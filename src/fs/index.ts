@@ -88,12 +88,31 @@ export const verifyMagicNumber = async (
   }
 };
 
+export interface SafeReadOptions {
+  /** Optional maximum file size in bytes (DoS protection). */
+  maxBytes?: number;
+}
+
 /**
  * Safely reads a file from a root-locked directory.
+ * Resolves canonical symlinks via `resolveSafeRealPath` before opening the file
+ * and optionally enforces a `maxBytes` size limit.
  */
-export const safeRead = async (rootDir: string, filePath: string): Promise<string> => {
+export const safeRead = async (
+  rootDir: string,
+  filePath: string,
+  options: SafeReadOptions = {},
+): Promise<string> => {
   const fs = await import('node:fs/promises');
-  const safePath = resolveSafePath(rootDir, filePath);
+  const safePath = await resolveSafeRealPath(rootDir, filePath);
+  if (options.maxBytes !== undefined) {
+    const stat = await fs.stat(safePath);
+    if (stat.size > options.maxBytes) {
+      throw new Error(
+        `Security Error: File exceeds maximum allowed size of ${options.maxBytes} bytes.`,
+      );
+    }
+  }
   return fs.readFile(safePath, 'utf8');
 };
 

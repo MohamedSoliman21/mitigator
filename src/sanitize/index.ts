@@ -112,37 +112,95 @@ export const preventDOMClobbering = (html: string, prefix: string = 'sk-'): stri
 };
 
 /**
- * Basic SVG & MathML sanitization.
+ * Safe SVG & MathML sanitization using `sanitize-html`'s HTML5 parser.
+ * Strips `<script>`, `<foreignObject>`, `<animate*>`, `<set>`, `<handler>`, `<discard>`,
+ * all `on*` event handler attributes, and unsafe URL schemes on `href`/`xlink:href`.
  */
 export const sanitizeMediaTags = (html: string): string => {
-  const dangerousTags = [
-    'script',
-    'animate',
-    'set',
-    'animateMotion',
-    'animateTransform',
-    'handler',
-    'discard',
-    'foreignObject',
-  ];
-  let result = html;
-  dangerousTags.forEach((tag) => {
-    const regex = new RegExp(String.raw`<${tag}[^>]*>[\s\S]*?<\/${tag}>|<${tag}[^>]*\/>`, 'gi');
-    result = result.replaceAll(regex, '');
+  return sanitizeHtmlLib(html, {
+    allowedTags: [
+      'svg',
+      'g',
+      'path',
+      'circle',
+      'ellipse',
+      'rect',
+      'line',
+      'polyline',
+      'polygon',
+      'text',
+      'tspan',
+      'defs',
+      'title',
+      'desc',
+      'math',
+      'mi',
+      'mn',
+      'mo',
+      'ms',
+      'mtext',
+      'mrow',
+      'mfrac',
+      'msqrt',
+      'mroot',
+      'msup',
+      'msub',
+      'msubsup',
+    ],
+    allowedAttributes: {
+      '*': [
+        'id',
+        'class',
+        'viewBox',
+        'width',
+        'height',
+        'fill',
+        'stroke',
+        'stroke-width',
+        'd',
+        'cx',
+        'cy',
+        'r',
+        'rx',
+        'ry',
+        'x',
+        'y',
+        'x1',
+        'y1',
+        'x2',
+        'y2',
+        'points',
+        'transform',
+        'xmlns',
+      ],
+    },
+    allowedSchemes: ['http', 'https'],
+    allowProtocolRelative: false,
+    enforceHtmlBoundary: true,
+    parser: {
+      lowerCaseTags: true,
+      lowerCaseAttributeNames: true,
+    },
   });
-  return result;
 };
 
 /**
  * Validates if a string is a safe URL.
+ * Rejects control characters, protocol-relative URLs (`//`), backslash authority bypasses (`/\`),
+ * and any scheme outside `https:`, `http:`, `mailto:`, `tel:`.
  */
 export const isSafeUrl = (url: string): boolean => {
+  const trimmed = url.trim();
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return false;
+
   const allowedProtocols = ['https:', 'http:', 'mailto:', 'tel:'];
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(trimmed);
     return allowedProtocols.includes(parsed.protocol);
   } catch {
-    const low = url.trim().toLowerCase();
+    if (trimmed.includes('\\')) return false;
+    const low = trimmed.toLowerCase();
     return (
       !low.startsWith('javascript:') &&
       !low.startsWith('//') &&

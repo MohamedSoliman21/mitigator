@@ -9,6 +9,18 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- **AES-GCM Tag Truncation (`crypto`)**: Enforced 16-byte authentication tag and 12-byte IV lengths (`authTagLength: 16`) in `decryptSession` and `decryptSessionWithKeyring`.
+- **Worker Thread Isolation (`crypto`)**: Guarded `startWorkerIfChild` with `MITIGATOR_WORKER_MARKER` so user worker threads importing `mitigator` are never hijacked.
+- **Open Redirect & URL Bypass (`http`, `sanitize`)**: Hardened `isSafeRedirect` and `isSafeUrl` against backslash (`/\evil.com`), control-character, embedded-credential, and non-HTTP scheme bypasses.
+- **SSRF & `safeFetch` Hardening (`http`)**: Added DNS resolution via `createSafeDnsLookup()` in `safeFetch`, streaming `maxBytes` enforcement for chunked responses, full-lifecycle timeouts, trailing-dot normalization (`localhost.`), and IPv4-in-IPv6 (`::127.0.0.1`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) plus RFC 2544 / TEST-NET range blocking in `isPrivateOrInternalIP`.
+- **SVG/MathML XSS (`sanitize`)**: Replaced regex-based `sanitizeMediaTags` with `sanitize-html` using an explicit SVG/MathML allowlist that strips unclosed `<script>` tags and `on*` event handlers.
+- **Passkey / WebAuthn Verification (`auth`)**: Required `expectedOrigin` and rejected `crossOrigin: true` in `verifyPasskeyRegistration`; added `authData` length check, User Presence (`UP`), optional User Verification (`UV`), and optional `rpIdHash` verification to `verifyPasskeyAssertion`.
+- **CSRF Session Binding (`auth`)**: Added optional `sessionId` binding to `generateCSRF` and `verifyCSRF` (OWASP Signed Double-Submit Cookie pattern).
+- **Symlink & Size Protection (`fs`)**: Updated `safeRead` to resolve canonical paths via `resolveSafeRealPath` and added an optional `maxBytes` limit.
+- **Rate-Limit IP Spoofing (`presets`)**: Added `getClientIp` and `trustedProxyHops` options to `fetchMiddleware` and changed default `X-Forwarded-For` extraction to read from the right-hand side.
+
 ---
 
 ## [2.0.0] — 2026-11-18

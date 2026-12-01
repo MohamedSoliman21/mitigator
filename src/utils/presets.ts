@@ -199,11 +199,7 @@ export const fastifyPlugin = (
       )
     : null;
 
-  // Fastify requires async plugins (or a `done` callback); no await is needed here.
-  // Fastify requires async plugins (or a `done` callback); no await is needed here.
-  return async (fastify: FastifyInstanceLike) => {
-    // NOSONAR
-    // NOSONAR
+  return (fastify: FastifyInstanceLike): Promise<void> => {
     fastify.addHook('onRequest', async (req: FastifyRequestLike, reply: FastifyReplyLike) => {
       Object.entries(headers.standardHeaders).forEach(([key, value]) => {
         reply.header(key, value);
@@ -218,11 +214,7 @@ export const fastifyPlugin = (
       }
     });
 
-    // Async hook signals completion to Fastify without needing `done()`.
-    // Async hook signals completion to Fastify without needing `done()`.
-    fastify.addHook('preHandler', async (req: FastifyRequestLike, reply: FastifyReplyLike) => {
-      // NOSONAR
-      // NOSONAR
+    fastify.addHook('preHandler', (req: FastifyRequestLike, reply: FastifyReplyLike) => {
       try {
         if (req.body && typeof req.body === 'object') {
           if (validate.scanForSecrets(req.body)) {
@@ -235,14 +227,17 @@ export const fastifyPlugin = (
       } catch (err: unknown) {
         const secureErr = toSecureError(err, 'BAD_INPUT');
         reply.code(400).send(secureErr.toJSON());
-        return reply;
+        return Promise.resolve(reply);
       }
 
       req.mitigator = {
         sanitize: (html: string) => sanitize.sanitizeHtml(html),
         safeJson: (text: string) => safeJson.parse(text),
       };
+      return Promise.resolve();
     });
+
+    return Promise.resolve();
   };
 };
 
@@ -301,6 +296,46 @@ export class NestJsMitigatorMiddleware {
   }
 }
 
+export interface FetchMiddlewareOptions {
+  rateLimit?: boolean;
+  rateLimitWindowMs?: number;
+  rateLimitMax?: number;
+  /**
+   * Custom client IP resolver (recommended in production).
+   * Overrides `trustedProxyHops` and header-based extraction.
+   */
+  getClientIp?: (request: Request) => string;
+  /**
+   * Number of trusted reverse proxies in front of the application.
+   * When set (e.g. `1`), extracts the IP from the right-hand side of `X-Forwarded-For`
+   * so client-spoofed leftmost entries cannot bypass rate limiting.
+   */
+  trustedProxyHops?: number;
+}
+
+const resolveFetchClientIp = (request: Request, options: FetchMiddlewareOptions): string => {
+  if (options.getClientIp) {
+    return options.getClientIp(request) || 'unknown';
+  }
+  const xff = request.headers.get('x-forwarded-for');
+  if (xff) {
+    const parts = xff
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length > 0) {
+      const hops = options.trustedProxyHops ?? 1;
+      const idx = Math.max(0, parts.length - Math.max(1, hops));
+      return parts[idx];
+    }
+  }
+  return (
+    request.headers.get('cf-connecting-ip')?.trim() ||
+    request.headers.get('x-real-ip')?.trim() ||
+    'unknown'
+  );
+};
+
 /**
  * Universal Fetch-standard security middleware for Hono, Bun, Deno, Cloudflare Workers,
  * and Next.js App Router. Returns a `429` Response if rate-limited, or `null` if allowed,
@@ -308,12 +343,12 @@ export class NestJsMitigatorMiddleware {
  */
 export const fetchMiddleware = async (
   request: Request,
-  options: { rateLimit?: boolean; rateLimitWindowMs?: number; rateLimitMax?: number } = {},
+  options: FetchMiddlewareOptions = {},
   limiter?: RateLimiter,
 ): Promise<{ blocked: Response | null; headers: Record<string, string> }> => {
   const securityHeaders = { ...headers.standardHeaders };
   if (options.rateLimit && limiter) {
-    const ip = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
+    const ip = resolveFetchClientIp(request, options);
     if (await limiter.isLimited(ip)) {
       return {
         blocked: new Response(JSON.stringify({ error: 'Too Many Requests' }), {

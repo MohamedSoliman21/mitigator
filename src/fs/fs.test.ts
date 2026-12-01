@@ -111,10 +111,28 @@ describe('Filesystem Module', () => {
 
   describe('safeRead', () => {
     it('should read file if within root', async () => {
+      vi.mocked(fs.realpath).mockImplementation((p) => Promise.resolve(String(p)));
       vi.mocked(fs.readFile).mockResolvedValue('file content' as never);
       const content = await safeRead(rootDir, 'data.txt');
       expect(content).toBe('file content');
       expect(fs.readFile).toHaveBeenCalledWith(resolve(rootDir, 'data.txt'), 'utf8');
+    });
+
+    it('should reject symlinks escaping root', async () => {
+      vi.mocked(fs.realpath)
+        .mockResolvedValueOnce(resolve(rootDir))
+        .mockResolvedValueOnce(resolve('/etc/passwd'));
+      await expect(safeRead(rootDir, 'evil-link.txt')).rejects.toThrow(
+        'Symlink path traversal attempt detected',
+      );
+    });
+
+    it('should enforce maxBytes option', async () => {
+      vi.mocked(fs.realpath).mockImplementation((p) => Promise.resolve(String(p)));
+      vi.mocked(fs.stat).mockResolvedValue({ size: 1024 } as never);
+      await expect(safeRead(rootDir, 'big.txt', { maxBytes: 100 })).rejects.toThrow(
+        'exceeds maximum allowed size',
+      );
     });
 
     it('should throw if path is unsafe', async () => {

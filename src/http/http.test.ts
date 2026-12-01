@@ -237,7 +237,15 @@ describe('HTTP Module', () => {
       ).rejects.toThrow();
     });
 
-    it('safeFetch should fetch valid URLs and enforce maxBytes', async () => {
+    it('safeFetch should fetch valid URLs, check DNS, and enforce maxBytes on headers and streams', async () => {
+      const publicLookup = ((_host: string, _opts: unknown, cb?: unknown) => {
+        const callback = (typeof _opts === 'function' ? _opts : cb) as (
+          err: null,
+          addrs: { address: string; family: number }[],
+        ) => void;
+        callback(null, [{ address: '93.184.216.34', family: 4 }]);
+      }) as ReturnType<typeof createSafeDnsLookup>;
+
       const mockFetch = vi.fn().mockResolvedValue(
         new Response('ok', {
           status: 200,
@@ -246,12 +254,33 @@ describe('HTTP Module', () => {
       );
       vi.stubGlobal('fetch', mockFetch);
 
-      const res = await safeFetch('https://api.example.com/health');
+      const res = await safeFetch('https://api.example.com/health', { lookup: publicLookup });
       expect(res.status).toBe(200);
+      expect(await res.text()).toBe('ok');
       expect(mockFetch).toHaveBeenCalledWith(
         'https://api.example.com/health',
         expect.objectContaining({ redirect: 'error' }),
       );
+
+      // Rejects when DNS resolves to private IP
+      const privateLookup = ((_host: string, _opts: unknown, cb?: unknown) => {
+        const callback = (typeof _opts === 'function' ? _opts : cb) as (
+          err: Error,
+          addr: string,
+        ) => void;
+        callback(new Error('Security Error: DNS resolution returned a private/internal IP.'), '');
+      }) as ReturnType<typeof createSafeDnsLookup>;
+      await expect(
+        safeFetch('https://rebind.example.com/', { lookup: privateLookup }),
+      ).rejects.toThrow(/private\/internal IP/);
+
+      // Rejects when streamed chunked body exceeds maxBytes (no Content-Length)
+      mockFetch.mockResolvedValueOnce(new Response('0123456789abcdef', { status: 200 }));
+      const streamed = await safeFetch('https://api.example.com/stream', {
+        maxBytes: 5,
+        lookup: publicLookup,
+      });
+      await expect(streamed.text()).rejects.toThrow(/maximum allowed size/);
 
       mockFetch.mockResolvedValueOnce(
         new Response('too big', {
@@ -259,11 +288,25 @@ describe('HTTP Module', () => {
           headers: { 'content-length': '1000' },
         }),
       );
-      await expect(safeFetch('https://api.example.com/large', { maxBytes: 100 })).rejects.toThrow(
-        /maximum allowed size/,
-      );
+      await expect(
+        safeFetch('https://api.example.com/large', { maxBytes: 100, lookup: publicLookup }),
+      ).rejects.toThrow(/maximum allowed size/);
 
       vi.unstubAllGlobals();
+    });
+
+    it('should block open redirects and SSRF edge cases (Sprint 1 regressions)', () => {
+      expect(isSafeRedirect('/\\evil.com')).toBe(false);
+      expect(isSafeRedirect('javascript://ok.com/%0Aalert(1)', ['ok.com'])).toBe(false);
+      expect(isSafeRedirect('https://user:pass@ok.com/', ['ok.com'])).toBe(false);
+
+      expect(() => validateSafeOutboundUrl('https://localhost./admin')).toThrow(
+        /Disallowed internal hostname/,
+      );
+      expect(isPrivateOrInternalIP('::127.0.0.1')).toBe(true);
+      expect(isPrivateOrInternalIP('64:ff9b::7f00:1')).toBe(true);
+      expect(isPrivateOrInternalIP('2002:7f00:1::')).toBe(true);
+      expect(isPrivateOrInternalIP('198.18.0.1')).toBe(true);
     });
   });
 });

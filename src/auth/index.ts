@@ -104,12 +104,14 @@ export const isHoneyToken = (token: string, prefix: string = 'sk'): boolean => {
  *
  * - Without a `secret`: returns identical `token` and `cookieValue` for standard
  *   stateless Double-Submit Cookie verification.
- * - With a `secret`: binds `cookieValue` to `token` using `HMAC-SHA256(secret, token)`
- *   (Signed Double-Submit Cookie pattern), protecting against subdomain cookie-tossing.
+ * - With a `secret` and `sessionId`: binds `cookieValue` to both the session and token
+ *   using `HMAC-SHA256(secret, `${sessionId}!${token}`)` (OWASP Signed Double-Submit
+ *   Cookie pattern), protecting against subdomain cookie-tossing.
  */
-export const generateCSRF = (secret?: string) => {
+export const generateCSRF = (secret?: string, sessionId?: string) => {
   const token = randomBytes(32).toString('hex');
-  const cookieValue = secret ? createHmac('sha256', secret).update(token).digest('hex') : token;
+  const message = sessionId !== undefined ? `${sessionId}!${token}` : token;
+  const cookieValue = secret ? createHmac('sha256', secret).update(message).digest('hex') : token;
   return { token, cookieValue };
 };
 
@@ -117,10 +119,12 @@ export const verifyCSRF = (
   providedToken: string,
   cookieToken: string,
   secret?: string,
+  sessionId?: string,
 ): boolean => {
   if (!providedToken || !cookieToken) return false;
+  const message = sessionId !== undefined ? `${sessionId}!${providedToken}` : providedToken;
   const expectedCookie = secret
-    ? createHmac('sha256', secret).update(providedToken).digest('hex')
+    ? createHmac('sha256', secret).update(message).digest('hex')
     : providedToken;
   const expectedBuf = Buffer.from(expectedCookie, 'hex');
   const cookieBuf = Buffer.from(cookieToken, 'hex');
@@ -232,9 +236,13 @@ export interface PasskeyRegistrationResult {
 export const verifyPasskeyRegistration = (
   clientDataJSONStr: string,
   expectedChallenge: string,
-  expectedOrigin?: string,
+  expectedOrigin: string,
 ): PasskeyRegistrationResult => {
   try {
+    if (!expectedOrigin) {
+      return { verified: false, error: 'Expected origin is required.' };
+    }
+
     // Resolve the raw JSON: try direct parse first (raw JSON string),
     // then fall back to base64url decode (browser-sent format).
     let jsonStr = clientDataJSONStr;
@@ -259,15 +267,14 @@ export const verifyPasskeyRegistration = (
       timingSafeEqual(receivedBytes, expectedBytes);
 
     const typeMatches = clientData.type === 'webauthn.create';
-
-    let originMatches = true;
-    if (expectedOrigin && clientData.origin !== expectedOrigin) {
-      originMatches = false;
-    }
+    const originMatches = clientData.origin === expectedOrigin;
 
     if (!challengeMatches) return { verified: false, error: 'Challenge mismatch.' };
     if (!typeMatches) return { verified: false, error: 'Invalid type (expected webauthn.create).' };
     if (!originMatches) return { verified: false, error: 'Origin mismatch.' };
+    if (clientData.crossOrigin === true) {
+      return { verified: false, error: 'Cross-origin registration is not allowed.' };
+    }
 
     return { verified: true };
   } catch (err: unknown) {
@@ -376,34 +383,89 @@ export interface PasskeyAssertionResult {
  * if (!result.verified) throw new Error(result.error);
  * await db.updateSignCount(credentialId, result.newSignCount!);
  */
+export interface PasskeyAssertionOptions {
+  /** Expected origin (e.g. `'https://example.com'`). */
+  origin: string;
+  /** Expected Relying Party ID (e.g. `'example.com'`). Verified against `authData.rpIdHash` (§7.2 step 15). */
+  rpId?: string;
+  /** When `true`, requires the User Verified (UV, bit 2) flag in `authData` (§7.2 step 16). */
+  requireUserVerification?: boolean;
+}
+
+const decodeClientDataJSON = (
+  clientDataJSONStr: string,
+): { jsonStr: string; clientData: Record<string, unknown> } => {
+  try {
+    return {
+      jsonStr: clientDataJSONStr,
+      clientData: JSON.parse(clientDataJSONStr) as Record<string, unknown>,
+    };
+  } catch {
+    const jsonStr = Buffer.from(clientDataJSONStr, 'base64url').toString('utf8');
+    return { jsonStr, clientData: JSON.parse(jsonStr) as Record<string, unknown> };
+  }
+};
+
+const verifyAssertionAuthData = (
+  authData: Buffer,
+  storedSignCount: number,
+  rpId?: string,
+  requireUserVerification?: boolean,
+): { ok: true; newSignCount: number } | { ok: false; error: string } => {
+  if (!Buffer.isBuffer(authData) || authData.length < 37) {
+    return { ok: false, error: 'Invalid authenticatorData: minimum length is 37 bytes.' };
+  }
+  if (rpId !== undefined) {
+    const expectedRpIdHash = createHash('sha256').update(rpId).digest();
+    if (!timingSafeEqual(authData.subarray(0, 32), expectedRpIdHash)) {
+      return { ok: false, error: 'RP ID hash mismatch.' };
+    }
+  }
+  const flags = authData[32];
+  if ((flags & 0x01) === 0) {
+    return { ok: false, error: 'User Presence (UP) flag is not set.' };
+  }
+  if (requireUserVerification && (flags & 0x04) === 0) {
+    return { ok: false, error: 'User Verification (UV) flag is not set.' };
+  }
+  const newSignCount = authData.readUInt32BE(33);
+  if (storedSignCount !== 0 && newSignCount <= storedSignCount) {
+    return {
+      ok: false,
+      error: `Replay attack or cloned authenticator detected: signCount ${newSignCount} is not greater than stored ${storedSignCount}.`,
+    };
+  }
+  return { ok: true, newSignCount };
+};
+
 export const verifyPasskeyAssertion = (
   clientDataJSONStr: string,
   expectedChallenge: string,
-  expectedOrigin: string,
+  expectedOriginOrOptions: string | PasskeyAssertionOptions,
   storedSignCount: number,
   authData: Buffer,
   signature: Buffer,
   publicKeyPem: string,
 ): PasskeyAssertionResult => {
   try {
-    // Step 1: Resolve raw JSON — same dual-format handling as verifyPasskeyRegistration
-    let jsonStr = clientDataJSONStr;
-    try {
-      JSON.parse(clientDataJSONStr);
-    } catch {
-      // Not raw JSON — treat as base64url-encoded clientDataJSON (browser format)
-      jsonStr = Buffer.from(clientDataJSONStr, 'base64url').toString('utf8');
-    }
+    const {
+      origin: expectedOrigin,
+      rpId,
+      requireUserVerification,
+    } = typeof expectedOriginOrOptions === 'string'
+      ? { origin: expectedOriginOrOptions }
+      : expectedOriginOrOptions;
 
-    const clientData = JSON.parse(jsonStr);
+    const { jsonStr, clientData } = decodeClientDataJSON(clientDataJSONStr);
 
-    // Step 2: type must be 'webauthn.get'
     if (clientData.type !== 'webauthn.get') {
       return { verified: false, error: 'Invalid type (expected webauthn.get).' };
     }
 
-    // Step 3: Compare challenge bytes via timingSafeEqual (§7.2 step 11)
-    const receivedBytes = Buffer.from(clientData.challenge ?? '', 'base64url');
+    const receivedBytes = Buffer.from(
+      typeof clientData.challenge === 'string' ? clientData.challenge : '',
+      'base64url',
+    );
     const expectedBytes = Buffer.from(expectedChallenge, 'base64url');
     const challengeMatches =
       receivedBytes.length === expectedBytes.length &&
@@ -411,31 +473,26 @@ export const verifyPasskeyAssertion = (
       timingSafeEqual(receivedBytes, expectedBytes);
 
     if (!challengeMatches) return { verified: false, error: 'Challenge mismatch.' };
-
-    // Step 4: Verify origin
-    if (clientData.origin !== expectedOrigin) {
-      return { verified: false, error: 'Origin mismatch.' };
+    if (clientData.origin !== expectedOrigin) return { verified: false, error: 'Origin mismatch.' };
+    if (clientData.crossOrigin === true) {
+      return { verified: false, error: 'Cross-origin assertion is not allowed.' };
     }
 
-    // Step 5: Sign count — must be strictly greater to detect cloned authenticators.
-    // Per §7.2 step 17: if storedSignCount is 0 (counter not supported), skip check.
-    const newSignCount: number = authData.readUInt32BE(33);
-    if (storedSignCount !== 0 && newSignCount <= storedSignCount) {
-      return {
-        verified: false,
-        error: `Replay attack or cloned authenticator detected: signCount ${newSignCount} is not greater than stored ${storedSignCount}.`,
-      };
-    }
+    const authCheck = verifyAssertionAuthData(
+      authData,
+      storedSignCount,
+      rpId,
+      requireUserVerification,
+    );
+    if (!authCheck.ok) return { verified: false, error: authCheck.error };
 
-    // Step 6: Verify signature over authData || SHA-256(clientDataJSON)
-    // The signed data is: authData || hash(clientDataJSON bytes) per §7.2 step 19
     const clientDataHash = createHash('sha256').update(Buffer.from(jsonStr, 'utf8')).digest();
     const signedData = Buffer.concat([authData, clientDataHash]);
+    if (!verify('sha256', signedData, publicKeyPem, signature)) {
+      return { verified: false, error: 'Signature verification failed.' };
+    }
 
-    const sigValid = verify('sha256', signedData, publicKeyPem, signature);
-    if (!sigValid) return { verified: false, error: 'Signature verification failed.' };
-
-    return { verified: true, newSignCount };
+    return { verified: true, newSignCount: authCheck.newSignCount };
   } catch (err: unknown) {
     return { verified: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -455,7 +512,7 @@ export const generateTOTP = (
 
   const key = Buffer.isBuffer(secret) ? secret : Buffer.from(secret, 'utf8');
   const hmac = createHmac('sha1', key).update(counterBuf).digest();
-  const offset = hmac[hmac.length - 1] & 0x0f;
+  const offset = (hmac.at(-1) ?? 0) & 0x0f;
   const code =
     ((hmac[offset] & 0x7f) << 24) |
     ((hmac[offset + 1] & 0xff) << 16) |

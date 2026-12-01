@@ -105,12 +105,16 @@ describe('Crypto Module', () => {
       expect(decrypted).toEqual(obj);
     });
 
-    it('should return null for invalid key or tampered data', () => {
+    it('should return null for invalid key, tampered data, or truncated GCM auth tag', () => {
       const obj = { userId: 123 };
       const encrypted = encryptSession(obj, key);
       const tampered = encrypted.slice(0, -1) + (encrypted.endsWith('0') ? '1' : '0');
       expect(decryptSession(tampered, key)).toBeNull();
       expect(decryptSession(encrypted, randomBytes(32))).toBeNull();
+
+      // Truncated 4-byte auth tag must be rejected
+      const [ivHex, authTagHex, ctHex] = encrypted.split(':');
+      expect(decryptSession(`${ivHex}:${authTagHex.slice(0, 8)}:${ctHex}`, key)).toBeNull();
     });
   });
 
@@ -333,7 +337,10 @@ describe('Crypto Module', () => {
           parentPort: {
             postMessage: mockPostMessage,
           },
-          workerData: { functionName: 'hashPassword' },
+          workerData: {
+            __mitigator: '__mitigator_crypto_worker_v1__',
+            functionName: 'hashPassword',
+          },
         };
       });
 
@@ -353,7 +360,11 @@ describe('Crypto Module', () => {
           parentPort: {
             postMessage: mockPostMessage,
           },
-          workerData: { functionName: 'hashPassword', args: ['my-pass', 'my-salt'] },
+          workerData: {
+            __mitigator: '__mitigator_crypto_worker_v1__',
+            functionName: 'hashPassword',
+            args: ['my-pass', 'my-salt'],
+          },
         };
       });
 
@@ -374,7 +385,11 @@ describe('Crypto Module', () => {
           parentPort: {
             postMessage: mockPostMessage,
           },
-          workerData: { functionName: 'hashPassword', args: [null, 'my-salt'] },
+          workerData: {
+            __mitigator: '__mitigator_crypto_worker_v1__',
+            functionName: 'hashPassword',
+            args: [null, 'my-salt'],
+          },
         };
       });
 
@@ -395,7 +410,11 @@ describe('Crypto Module', () => {
           parentPort: {
             postMessage: mockPostMessage,
           },
-          workerData: { functionName: 'splitSecret', args: ['my-secret', 3, 2] },
+          workerData: {
+            __mitigator: '__mitigator_crypto_worker_v1__',
+            functionName: 'splitSecret',
+            args: ['my-secret', 3, 2],
+          },
         };
       });
 
@@ -416,7 +435,11 @@ describe('Crypto Module', () => {
           parentPort: {
             postMessage: mockPostMessage,
           },
-          workerData: { functionName: 'reconstructSecret', args: [['1:01']] },
+          workerData: {
+            __mitigator: '__mitigator_crypto_worker_v1__',
+            functionName: 'reconstructSecret',
+            args: [['1:01']],
+          },
         };
       });
 
@@ -437,7 +460,10 @@ describe('Crypto Module', () => {
           parentPort: {
             postMessage: mockPostMessage,
           },
-          workerData: { functionName: 'unknown' },
+          workerData: {
+            __mitigator: '__mitigator_crypto_worker_v1__',
+            functionName: 'unknown',
+          },
         };
       });
 
@@ -459,7 +485,11 @@ describe('Crypto Module', () => {
           parentPort: {
             postMessage: mockPostMessage,
           },
-          workerData: { functionName: 'hashPassword', args: null },
+          workerData: {
+            __mitigator: '__mitigator_crypto_worker_v1__',
+            functionName: 'hashPassword',
+            args: null,
+          },
         };
       });
 
@@ -469,6 +499,25 @@ describe('Crypto Module', () => {
         status: 'error',
         error: expect.stringContaining('not iterable'),
       });
+    });
+
+    it('should NOT hijack user workers that lack the Mitigator worker marker', async () => {
+      vi.resetModules();
+      const mockPostMessage = vi.fn();
+      vi.doMock('node:worker_threads', () => {
+        return {
+          Worker: class {},
+          isMainThread: false,
+          parentPort: {
+            postMessage: mockPostMessage,
+          },
+          workerData: { userTask: 'image-resize' },
+        };
+      });
+
+      await import('./index.js');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(mockPostMessage).not.toHaveBeenCalled();
     });
   });
 });

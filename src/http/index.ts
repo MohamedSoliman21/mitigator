@@ -122,12 +122,33 @@ export const projectNoise = <T extends Record<string, unknown>>(obj: T): T => {
 
 /**
  * Safe Redirect.
+ * Validates that a redirect target is either a safe relative path (blocking protocol-relative
+ * `//`, backslash `/\`, and control-character bypasses) or an `http:`/`https:` URL whose
+ * hostname is explicitly in `allowedHosts` and contains no embedded credentials.
  */
 export const isSafeRedirect = (url: string, allowedHosts: string[] = []): boolean => {
-  if (url.startsWith('/')) return !url.startsWith('//');
+  const trimmed = url.trim();
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return false;
+
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//') || trimmed.startsWith('/\\') || trimmed.includes('\\')) {
+      return false;
+    }
+    try {
+      const resolved = new URL(trimmed, 'https://mitigator.invalid');
+      return resolved.origin === 'https://mitigator.invalid';
+    } catch {
+      return false;
+    }
+  }
+
   try {
-    const parsed = new URL(url);
-    return allowedHosts.includes(parsed.hostname);
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (parsed.username || parsed.password) return false;
+    const normalizedAllowed = allowedHosts.map((h) => h.toLowerCase());
+    return normalizedAllowed.includes(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }
@@ -144,17 +165,94 @@ export const generateSRI = (
   return `${algorithm}-${hash}`;
 };
 
-const isPrivateIPv4 = (ip: string): boolean => {
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return true;
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
+const stripTrailingDots = (host: string): string => {
+  let end = host.length;
+  while (end > 0 && host[end - 1] === '.') {
+    end--;
+  }
+  return host.slice(0, end);
+};
+
+const isReservedIPv4Range = (a: number, b: number, c: number): boolean => {
   if (a === 169 && b === 254) return true; // Link-local / Cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
   if (a === 192 && b === 168) return true; // RFC 1918
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  if (a >= 224) return true; // Multicast & Reserved
-  return false;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking (RFC 2544)
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  return a === 100 && b >= 64 && b <= 127; // CGNAT
+};
+
+const isPrivateIPv4 = (ip: string): boolean => {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return true;
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  return isReservedIPv4Range(a, b, c);
+};
+
+/**
+ * Expands a valid IPv6 address (including `::` compression and embedded dotted-quad IPv4)
+ * into an 8-element array of 16-bit unsigned integers.
+ */
+const expandIPv6 = (ip: string): number[] | null => {
+  let addr = ip;
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.includes('.')) {
+    const ipv4Part = addr.slice(lastColon + 1);
+    const v4 = ipv4Part.split('.').map(Number);
+    if (v4.length !== 4 || v4.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return null;
+    const h1 = ((v4[0] << 8) | v4[1]).toString(16);
+    const h2 = ((v4[2] << 8) | v4[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${h1}:${h2}`;
+  }
+
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0 || (halves.length === 1 && missing !== 0)) return null;
+
+  const full = [...left, ...new Array<string>(missing).fill('0'), ...right];
+  const hextets = full.map((h) => Number.parseInt(h, 16));
+  if (hextets.some((h) => Number.isNaN(h) || h < 0 || h > 0xffff)) return null;
+  return hextets;
+};
+
+const hextetsToIPv4 = (hi: number, lo: number): string =>
+  `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+
+const isPrivateEmbeddedIPv6 = (h: number[]): boolean | null => {
+  const allZeroPrefix5 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+  if (allZeroPrefix5 && h[5] === 0 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) return true;
+  if (allZeroPrefix5 && (h[5] === 0xffff || h[5] === 0)) {
+    return isPrivateIPv4(hextetsToIPv4(h[6], h[7]));
+  }
+  if (h[0] === 0x0064 && h[1] === 0xff9b) {
+    if (h[2] === 1) return true;
+    if (h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+      return isPrivateIPv4(hextetsToIPv4(h[6], h[7]));
+    }
+  }
+  if (h[0] === 0x2002) {
+    return isPrivateIPv4(hextetsToIPv4(h[1], h[2]));
+  }
+  return null;
+};
+
+const isPrivateIPv6 = (normalized: string): boolean => {
+  const h = expandIPv6(normalized);
+  if (!h) return true;
+
+  const embeddedResult = isPrivateEmbeddedIPv6(h);
+  if (embeddedResult !== null) return embeddedResult;
+
+  if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true; // 100::/64 Discard
+  if ((h[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique Local
+  if ((h[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 Link-Local
+  return (h[0] & 0xff00) === 0xff00; // ff00::/8 Multicast
 };
 
 /**
@@ -168,17 +266,7 @@ export const isPrivateOrInternalIP = (ip: string): boolean => {
     .replace(/^\[|\]$/g, '');
   const version = isIP(normalized);
   if (version === 4) return isPrivateIPv4(normalized);
-  if (version === 6) {
-    if (normalized === '::1' || normalized === '::') return true;
-    if (normalized.startsWith('::ffff:')) {
-      return isPrivateIPv4(normalized.slice(7));
-    }
-    const firstHextet = Number.parseInt(normalized.split(':')[0] || '0', 16);
-    if ((firstHextet & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique Local
-    if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10 Link-Local
-    if ((firstHextet & 0xff00) === 0xff00) return true; // ff00::/8 Multicast
-    return false;
-  }
+  if (version === 6) return isPrivateIPv6(normalized);
   return true;
 };
 
@@ -202,14 +290,17 @@ export const validateSafeOutboundUrl = (url: string, options: SafeOutboundUrlOpt
   if (parsed.username || parsed.password) {
     throw new Error('Security Error: Embedded credentials are not allowed in outbound URLs.');
   }
-  const host = parsed.hostname.toLowerCase();
+  const host = stripTrailingDots(parsed.hostname.toLowerCase());
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal')) {
     throw new Error(`Security Error: Disallowed internal hostname "${host}".`);
   }
   if (isIP(host.replace(/^\[|\]$/g, '')) !== 0 && isPrivateOrInternalIP(host)) {
     throw new Error(`Security Error: Private or internal IP address "${host}" is blocked.`);
   }
-  if (options.allowedHosts && !options.allowedHosts.includes(host)) {
+  if (
+    options.allowedHosts &&
+    !options.allowedHosts.map((h) => stripTrailingDots(h.toLowerCase())).includes(host)
+  ) {
     throw new Error(`Security Error: Host "${host}" is not in the allowedHosts list.`);
   }
   return parsed;
@@ -257,11 +348,15 @@ export const createSafeDnsLookup = () => {
 export interface SafeFetchOptions extends RequestInit, SafeOutboundUrlOptions {
   timeoutMs?: number;
   maxBytes?: number;
+  /** Optional custom DNS lookup function (defaults to `createSafeDnsLookup()`). */
+  lookup?: ReturnType<typeof createSafeDnsLookup>;
 }
 
 /**
  * SSRF-hardened wrapper around `fetch()`.
- * Validates the URL, blocks redirects, enforces a timeout, and caps response body size.
+ * Validates the URL, resolves DNS via `createSafeDnsLookup()` to block private/internal IPs,
+ * blocks redirects, enforces a full-lifecycle timeout (headers + body), and caps response
+ * body size on both `Content-Length` and streamed chunks.
  */
 export const safeFetch = async (url: string, options: SafeFetchOptions = {}): Promise<Response> => {
   const {
@@ -269,29 +364,94 @@ export const safeFetch = async (url: string, options: SafeFetchOptions = {}): Pr
     allowedHosts,
     timeoutMs = 5000,
     maxBytes = 5 * 1024 * 1024,
+    lookup = createSafeDnsLookup(),
+    signal: callerSignal,
     ...fetchInit
   } = options;
   const parsed = validateSafeOutboundUrl(url, { allowHttp, allowedHosts });
 
+  // Resolve DNS before connecting to block hostnames that point to private/internal IPs
+  const bareHost = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (isIP(bareHost) === 0) {
+    await new Promise<void>((resolve, reject) => {
+      lookup(bareHost, { all: true }, (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+  }
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(
+    () => controller.abort(new Error('Request timeout exceeded.')),
+    timeoutMs,
+  );
+  const combinedSignal = callerSignal
+    ? AbortSignal.any([callerSignal, controller.signal])
+    : controller.signal;
 
   try {
     const response = await fetch(parsed.toString(), {
       ...fetchInit,
       redirect: 'error',
-      signal: controller.signal,
+      signal: combinedSignal,
     });
 
     const contentLength = response.headers.get('content-length');
     if (contentLength && Number.parseInt(contentLength, 10) > maxBytes) {
+      await response.body?.cancel();
+      clearTimeout(timer);
       throw new Error(
         `Security Error: Response exceeds maximum allowed size of ${maxBytes} bytes.`,
       );
     }
 
-    return response;
-  } finally {
+    if (!response.body) {
+      clearTimeout(timer);
+      return response;
+    }
+
+    let bytesRead = 0;
+    const reader = response.body.getReader();
+    const limitedStream = new ReadableStream<Uint8Array>({
+      async pull(streamController) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            clearTimeout(timer);
+            streamController.close();
+            return;
+          }
+          bytesRead += value.byteLength;
+          if (bytesRead > maxBytes) {
+            clearTimeout(timer);
+            await reader.cancel();
+            streamController.error(
+              new Error(
+                `Security Error: Response exceeds maximum allowed size of ${maxBytes} bytes.`,
+              ),
+            );
+            return;
+          }
+          streamController.enqueue(value);
+        } catch (err) {
+          clearTimeout(timer);
+          streamController.error(err);
+        }
+      },
+      async cancel(reason) {
+        clearTimeout(timer);
+        await reader.cancel(reason);
+      },
+    });
+
+    return new Response(limitedStream, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  } catch (err) {
     clearTimeout(timer);
+    throw err;
   }
 };

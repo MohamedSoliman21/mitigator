@@ -66,6 +66,9 @@ class BoundedWorkerSemaphore {
 /** Module-level singleton — shared across all runIsolatedCrypto calls. */
 const workerPool = new BoundedWorkerSemaphore();
 
+/** Internal marker used to identify workers spawned by Mitigator itself. */
+export const MITIGATOR_WORKER_MARKER = '__mitigator_crypto_worker_v1__';
+
 /**
  * Runs a high-CPU cryptographic function in a separate Worker Thread.
  * Concurrency is bounded by the module-level `workerPool` semaphore, preventing
@@ -84,7 +87,7 @@ export const runIsolatedCrypto = async <T = unknown>(
     const { Worker } = await import('node:worker_threads');
     return new Promise((resolve, reject) => {
       const worker = new Worker(getFilename(), {
-        workerData: { functionName, args },
+        workerData: { __mitigator: MITIGATOR_WORKER_MARKER, functionName, args },
       });
       worker.on('message', (msg) => {
         if (msg?.status === 'success') {
@@ -276,11 +279,14 @@ export const encryptSession = (obj: unknown, key: string | Buffer): string => {
  */
 export const decryptSession = <T = unknown>(sessionStr: string, key: string | Buffer): T | null => {
   try {
-    const [ivHex, authTagHex, encrypted] = sessionStr.split(':');
+    const parts = sessionStr.split(':');
+    if (parts.length !== 3) return null;
+    const [ivHex, authTagHex, encrypted] = parts;
     const keyBuffer = Buffer.isBuffer(key) ? key : Buffer.from(key, 'hex');
     const iv = Buffer.from(ivHex, 'hex');
     const authTag = Buffer.from(authTagHex, 'hex');
-    const decipher = createDecipheriv('aes-256-gcm', keyBuffer, iv);
+    if (iv.length !== 12 || authTag.length !== 16) return null;
+    const decipher = createDecipheriv('aes-256-gcm', keyBuffer, iv, { authTagLength: 16 });
     decipher.setAuthTag(authTag);
     let decrypted = decipher.update(encrypted, 'hex', 'utf8');
     decrypted += decipher.final('utf8');
@@ -511,7 +517,15 @@ const runWorkerTask = async (
 const startWorkerIfChild = async () => {
   try {
     const { isMainThread, parentPort, workerData } = await import('node:worker_threads');
-    if (!isMainThread && parentPort) await runWorkerTask(parentPort, workerData);
+    if (
+      !isMainThread &&
+      parentPort &&
+      workerData &&
+      typeof workerData === 'object' &&
+      (workerData as Record<string, unknown>).__mitigator === MITIGATOR_WORKER_MARKER
+    ) {
+      await runWorkerTask(parentPort, workerData);
+    }
   } catch {
     // node:worker_threads is not supported/needed in this environment, skip execution
   }
@@ -578,15 +592,21 @@ export const decryptSessionWithKeyring = <T = unknown>(
   aad?: string | Buffer,
 ): T | null => {
   try {
-    const [version, ivHex, authTagHex, encrypted] = sessionStr.split(':');
+    const parts = sessionStr.split(':');
+    if (parts.length !== 4) return null;
+    const [version, ivHex, authTagHex, encrypted] = parts;
     const keyBuffer = keyring.getKey(version);
     if (!keyBuffer || !ivHex || !authTagHex || !encrypted) return null;
 
-    const decipher = createDecipheriv('aes-256-gcm', keyBuffer, Buffer.from(ivHex, 'hex'));
+    const iv = Buffer.from(ivHex, 'hex');
+    const authTag = Buffer.from(authTagHex, 'hex');
+    if (iv.length !== 12 || authTag.length !== 16) return null;
+
+    const decipher = createDecipheriv('aes-256-gcm', keyBuffer, iv, { authTagLength: 16 });
     if (aad !== undefined) {
       decipher.setAAD(Buffer.isBuffer(aad) ? aad : Buffer.from(aad, 'utf8'));
     }
-    decipher.setAuthTag(Buffer.from(authTagHex, 'hex'));
+    decipher.setAuthTag(authTag);
     let decrypted = decipher.update(encrypted, 'hex', 'utf8');
     decrypted += decipher.final('utf8');
     const envelope = JSON.parse(decrypted) as { data: T; exp?: number };

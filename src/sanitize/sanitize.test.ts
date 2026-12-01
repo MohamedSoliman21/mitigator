@@ -97,7 +97,14 @@ describe('Sanitization Module', () => {
       const input = '<svg><script>alert(1)</script><circle cx="50" cy="50" r="40" /></svg>';
       const sanitized = sanitizeMediaTags(input);
       expect(sanitized).not.toContain('<script>');
-      expect(sanitized).toContain('<circle cx="50" cy="50" r="40" />');
+      expect(sanitized).toContain('<circle cx="50" cy="50" r="40">');
+    });
+
+    it('should strip unclosed script tags and event handlers like onload', () => {
+      expect(sanitizeMediaTags('<svg><script>alert(1)//</svg>')).not.toContain('alert(1)');
+      expect(sanitizeMediaTags('<svg onload="alert(1)"><circle r="5" /></svg>')).not.toContain(
+        'onload',
+      );
     });
 
     it('should remove animate tags', () => {
@@ -117,6 +124,11 @@ describe('Sanitization Module', () => {
     it('should block javascript: protocol', () => {
       expect(isSafeUrl('javascript:alert(1)')).toBe(false);
       expect(isSafeUrl(' JAVASCRIPT:alert(1)')).toBe(false);
+    });
+
+    it('should block backslash and control-character bypasses', () => {
+      expect(isSafeUrl('/\\evil.com')).toBe(false);
+      expect(isSafeUrl('https://example.com/\nfoo')).toBe(false);
     });
 
     it('should allow relative paths', () => {
