@@ -9,6 +9,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+---
+
+## [2.0.1] — 2026-12-01
+
 ### Security
 
 - **AES-GCM Tag Truncation (`crypto`)**: Enforced 16-byte authentication tag and 12-byte IV lengths (`authTagLength: 16`) in `decryptSession` and `decryptSessionWithKeyring`.
