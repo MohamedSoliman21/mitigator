@@ -9,6 +9,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+---
+
+## [2.1.0] — 2026-12-11
+
 ### Security
 
 - **SSRF DNS Rebinding Fix (`http`)**: Refactored `safeFetch()` to pin socket connections to the exact IP address(es) validated by `createSafeDnsLookup()` (preserving TLS SNI) and expanded `isPrivateOrInternalIP()` with full RFC 6890 IPv4/IPv6 ranges (`192.88.99.0/24`, `::ffff:0:0:0/96`, Teredo `2001:0000::/32`, `2001:db8::/32`, `2001:2::/48`, `2001:10::/28`, `2001:20::/28`, `fec0::/10`).
@@ -290,7 +294,8 @@ count: 0`) from "HIBP API was unreachable" (`apiAvailable: false`).
 - 200 unit tests across all modules. 100% line coverage.
 - GitHub Actions CI with Node.js 18/20/22 matrix, lint, format check, build, and coverage.
 
-[Unreleased]: https://github.com/MohamedSoliman21/mitigator/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/MohamedSoliman21/mitigator/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/MohamedSoliman21/mitigator/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/MohamedSoliman21/mitigator/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/MohamedSoliman21/mitigator/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/MohamedSoliman21/mitigator/compare/v1.0.6...v1.1.0
