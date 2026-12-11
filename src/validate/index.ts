@@ -107,14 +107,25 @@ export const SECRET_PATTERNS = [
 ];
 
 /**
- * Scans for secrets.
+ * Scans for secrets recursively with circular-reference and depth protection.
  */
-export const scanForSecrets = (input: unknown): boolean => {
+export const scanForSecrets = (
+  input: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+  depth: number = 0,
+): boolean => {
+  if (depth > 64) return false;
   if (typeof input === 'string') {
     return SECRET_PATTERNS.some((pattern) => pattern.test(input));
   }
+  if (Buffer.isBuffer(input) || input instanceof Uint8Array) {
+    const sample = Buffer.from(input.subarray(0, 65536)).toString('utf8');
+    return SECRET_PATTERNS.some((pattern) => pattern.test(sample));
+  }
   if (typeof input === 'object' && input !== null) {
-    return Object.values(input).some(scanForSecrets);
+    if (seen.has(input)) return false;
+    seen.add(input);
+    return Object.values(input).some((val) => scanForSecrets(val, seen, depth + 1));
   }
   return false;
 };

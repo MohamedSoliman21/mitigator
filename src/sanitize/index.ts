@@ -18,14 +18,18 @@ export const escapeHtml = (input: string): string => {
  * Strips all HTML tags from a string using `sanitize-html`'s HTML5 parser
  * (immune to nested tag reconstruction and attribute `>` bypasses).
  *
- * Note: Per HTML5 parsing rules, non-visible executable tags (`<script>`, `<style>`)
- * and their inner text are discarded completely rather than leaving raw script text behind.
+ * In v2.x, `stripExecutableContent` defaults to `false` (preserving inner text of
+ * `<script>`/`<style>` for backward compatibility). Pass `{ stripExecutableContent: true }`
+ * to discard executable tag contents completely (default in v3.0.0).
  */
-export const stripTags = (input: string): string => {
+export const stripTags = (
+  input: string,
+  options: { stripExecutableContent?: boolean } = {},
+): string => {
   return sanitizeHtmlLib(input, {
     allowedTags: [],
     allowedAttributes: {},
-    nonTextTags: [],
+    ...(options.stripExecutableContent ? {} : { nonTextTags: [] }),
   });
 };
 
@@ -86,29 +90,118 @@ export const sanitizeHtml = (
 };
 
 /**
- * Defensive post-processor that namespaces 'id' and 'name' attributes to prevent DOM Clobbering attacks.
- * Attackers use clobbering to overwrite global variables (window.foo) by naming an element 'id=foo'.
+ * Defensive post-processor that namespaces `id` and `name` attributes inside HTML tags
+ * to prevent DOM Clobbering attacks (e.g. `<img/id="config">`, `<img src="x"id="config">`).
+ *
+ * Uses a tag-aware attribute scanner so plain text nodes are never mutated and valid
+ * HTML5 attribute separators (`/` and adjacent quotes) cannot bypass namespacing.
  *
  * @param html The HTML string to process.
- * @param prefix The unique namespace prefix (default: sk-).
+ * @param prefix The unique namespace prefix (default: `sk-`).
  */
 export const preventDOMClobbering = (html: string, prefix: string = 'sk-'): string => {
-  const attrRegex = /(\s(id|name)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+  const rewriteTag = (tagBody: string): string => {
+    // Preserve tag name at start of tagBody; scan attributes after tag name
+    const tagNameMatch = /^([a-zA-Z][a-zA-Z0-9:-]*)/.exec(tagBody);
+    if (!tagNameMatch) return tagBody;
 
-  return html.replaceAll(attrRegex, (_match, attrPrefix, _attrName, val1, val2, val3) => {
-    const value = val1 || val2 || val3;
+    let out = tagNameMatch[0];
+    let i = out.length;
+    const len = tagBody.length;
 
-    let quote: string;
-    if (val3) {
-      quote = '';
-    } else if (val1) {
-      quote = '"';
-    } else {
-      quote = "'";
+    while (i < len) {
+      // Consume whitespace or HTML5 '/' separator
+      const sepStart = i;
+      while (i < len && /[\s/]/.test(tagBody[i])) i++;
+      out += tagBody.slice(sepStart, i);
+      if (i >= len) break;
+
+      // Read attribute name
+      const nameStart = i;
+      while (i < len && !/[\s=/>"']/.test(tagBody[i])) i++;
+      const attrName = tagBody.slice(nameStart, i);
+      if (!attrName) {
+        out += tagBody[i];
+        i++;
+        continue;
+      }
+
+      // Optional whitespace around '='
+      const ws1Start = i;
+      while (i < len && /\s/.test(tagBody[i])) i++;
+      const ws1 = tagBody.slice(ws1Start, i);
+
+      if (i < len && tagBody[i] === '=') {
+        i++; // consume '='
+        const ws2Start = i;
+        while (i < len && /\s/.test(tagBody[i])) i++;
+        const ws2 = tagBody.slice(ws2Start, i);
+
+        const isTarget = attrName.toLowerCase() === 'id' || attrName.toLowerCase() === 'name';
+        if (i < len && (tagBody[i] === '"' || tagBody[i] === "'")) {
+          const quote = tagBody[i];
+          i++;
+          const valStart = i;
+          while (i < len && tagBody[i] !== quote) i++;
+          const val = tagBody.slice(valStart, i);
+          if (i < len && tagBody[i] === quote) i++;
+          const nextVal =
+            isTarget && val.length > 0 && !val.startsWith(prefix) ? `${prefix}${val}` : val;
+          out += `${attrName}${ws1}=${ws2}${quote}${nextVal}${quote}`;
+        } else {
+          const valStart = i;
+          while (i < len && !/[\s/>]/.test(tagBody[i])) i++;
+          const val = tagBody.slice(valStart, i);
+          const nextVal =
+            isTarget && val.length > 0 && !val.startsWith(prefix) ? `${prefix}${val}` : val;
+          out += `${attrName}${ws1}=${ws2}${nextVal}`;
+        }
+      } else {
+        out += `${attrName}${ws1}`;
+      }
     }
+    return out;
+  };
 
-    return `${attrPrefix}${quote}${prefix}${value}${quote}`;
-  });
+  let result = '';
+  let i = 0;
+  while (i < html.length) {
+    if (html[i] === '<') {
+      if (html.startsWith('<!--', i)) {
+        const endComment = html.indexOf('-->', i + 4);
+        if (endComment === -1) {
+          result += html.slice(i);
+          break;
+        }
+        result += html.slice(i, endComment + 3);
+        i = endComment + 3;
+        continue;
+      }
+      // Find matching '>' outside quotes
+      let j = i + 1;
+      let quote: string | null = null;
+      while (j < html.length) {
+        const ch = html[j];
+        if (quote) {
+          if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === '>') {
+          break;
+        }
+        j++;
+      }
+      if (j < html.length && html[j] === '>') {
+        const inner = html.slice(i + 1, j);
+        result += `<${rewriteTag(inner)}>`;
+        i = j + 1;
+        continue;
+      }
+    }
+    result += html[i];
+    i++;
+  }
+  return result;
 };
 
 /**

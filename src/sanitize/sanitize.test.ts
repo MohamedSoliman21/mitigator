@@ -87,6 +87,26 @@ describe('Sanitization Module', () => {
       },
       { name: 'single quotes', input: "<div id='foo'></div>", expected: "<div id='sk-foo'></div>" },
       { name: 'no quotes', input: '<div id=foo></div>', expected: '<div id=sk-foo></div>' },
+      {
+        name: 'HTML5 slash separator bypass',
+        input: '<img/id="config">',
+        expected: '<img/id="sk-config">',
+      },
+      {
+        name: 'adjacent closing quote bypass',
+        input: '<img src="x"id="config">',
+        expected: '<img src="x"id="sk-config">',
+      },
+      {
+        name: 'empty id preserved without corruption',
+        input: '<div id=""></div>',
+        expected: '<div id=""></div>',
+      },
+      {
+        name: 'plain text nodes untouched',
+        input: '<p>my id=foo</p>',
+        expected: '<p>my id=foo</p>',
+      },
     ])('should handle $name', ({ input, expected }) => {
       expect(preventDOMClobbering(input)).toBe(expected);
     });

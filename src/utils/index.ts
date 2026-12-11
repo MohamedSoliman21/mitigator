@@ -28,17 +28,35 @@ export const redact = <T>(obj: T, redactKeys: Set<string> = SENSITIVE_KEYS): T =
   return redactWithNormalizedKeys(obj, normalizedKeys);
 };
 
-const redactWithNormalizedKeys = <T>(obj: T, normalizedKeys: Set<string>): T => {
+const redactWithNormalizedKeys = <T>(
+  obj: T,
+  normalizedKeys: Set<string>,
+  seen: WeakSet<object> = new WeakSet(),
+  depth: number = 0,
+): T => {
   if (obj === null || typeof obj !== 'object') return obj;
+  if (depth > 64) return '[MaxDepth]' as unknown as T;
+  if (seen.has(obj)) return '[Circular]' as unknown as T;
+
+  if (obj instanceof Date || obj instanceof RegExp || Buffer.isBuffer(obj)) {
+    return obj;
+  }
+  if (obj instanceof Error) {
+    return { name: obj.name, message: obj.message } as unknown as T;
+  }
+
+  seen.add(obj);
   if (Array.isArray(obj)) {
-    return obj.map((item) => redactWithNormalizedKeys(item, normalizedKeys)) as unknown as T;
+    return obj.map((item) =>
+      redactWithNormalizedKeys(item, normalizedKeys, seen, depth + 1),
+    ) as unknown as T;
   }
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj)) {
     if (normalizedKeys.has(key.toLowerCase())) {
       result[key] = '[REDACTED]';
-    } else if (typeof value === 'object') {
-      result[key] = redactWithNormalizedKeys(value, normalizedKeys);
+    } else if (typeof value === 'object' && value !== null) {
+      result[key] = redactWithNormalizedKeys(value, normalizedKeys, seen, depth + 1);
     } else {
       result[key] = value;
     }

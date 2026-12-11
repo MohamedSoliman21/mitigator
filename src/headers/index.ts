@@ -49,16 +49,39 @@ export const generateNonce = (length: number = 16): string => {
   return randomBytes(length).toString('base64');
 };
 
+const CSP_NONCE_REGEX = /^[A-Za-z0-9+/=-]+$/;
+const CSP_DIRECTIVE_REGEX = /^[a-zA-Z0-9-]+$/;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_HEADER_CHARS = /[\x00-\x1f\x7f;]/;
+
+const assertValidNonce = (nonce: string): void => {
+  if (!nonce || !CSP_NONCE_REGEX.test(nonce)) {
+    throw new Error('Security Error: Invalid CSP nonce contains unsafe characters.');
+  }
+};
+
 /**
- * Builds a CSP string.
+ * Builds a CSP string with strict directive, source, and nonce validation
+ * to prevent CSP directive injection and HTTP header splitting (CRLF).
  */
 export const buildCSP = (directives: CSPDirectives, nonce?: string): string => {
+  if (nonce !== undefined) {
+    assertValidNonce(nonce);
+  }
   return Object.entries(directives)
     .filter((entry): entry is [string, string[]] => {
       const sources = entry[1];
       return Array.isArray(sources) && sources.length > 0;
     })
     .map(([directive, sources]) => {
+      if (!CSP_DIRECTIVE_REGEX.test(directive)) {
+        throw new Error(`Security Error: Invalid CSP directive name "${directive}".`);
+      }
+      for (const src of sources) {
+        if (UNSAFE_HEADER_CHARS.test(src)) {
+          throw new Error('Security Error: CSP source contains unsafe header characters.');
+        }
+      }
       const updatedSources =
         nonce && (directive === 'script-src' || directive === 'style-src')
           ? [...sources, `'nonce-${nonce}'`]
@@ -69,13 +92,13 @@ export const buildCSP = (directives: CSPDirectives, nonce?: string): string => {
 };
 
 /**
- * Builds a 'Strict CSP' which is the industry gold standard.
- * It uses 'strict-dynamic' and nonces, rendering 99.9% of XSS impossible.
+ * Builds a 'Strict CSP' using `'strict-dynamic'` and a validated per-request nonce.
  *
  * @param nonce The nonce generated for the current request.
  * @returns {string} The formatted Strict CSP string.
  */
 export const buildStrictCSP = (nonce: string): string => {
+  assertValidNonce(nonce);
   return buildCSP({
     'object-src': ["'none'"],
     'script-src': ["'strict-dynamic'", `'nonce-${nonce}'`, "'unsafe-inline'", 'http:', 'https:'],
@@ -141,8 +164,22 @@ export const crossOriginIsolationHeaders = {
 export const buildPermissionsPolicy = (directives: Record<string, string[]>): string => {
   return Object.entries(directives)
     .map(([feature, allowlist]) => {
+      if (!CSP_DIRECTIVE_REGEX.test(feature)) {
+        throw new Error(`Security Error: Invalid Permissions-Policy feature "${feature}".`);
+      }
+      if (allowlist.length === 1 && allowlist[0] === '*') {
+        return `${feature}=*`;
+      }
       const formatted = allowlist
-        .map((origin) => (origin === 'self' || origin === '*' ? origin : `"${origin}"`))
+        .map((origin) => {
+          // eslint-disable-next-line no-control-regex
+          if (/[\x00-\x1f\x7f",]/.test(origin)) {
+            throw new Error(
+              'Security Error: Permissions-Policy origin contains unsafe characters.',
+            );
+          }
+          return origin === 'self' || origin === '*' ? origin : `"${origin}"`;
+        })
         .join(' ');
       return `${feature}=(${formatted})`;
     })

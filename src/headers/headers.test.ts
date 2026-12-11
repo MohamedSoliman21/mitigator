@@ -56,6 +56,12 @@ describe('Headers Module', () => {
       const occurrences = csp.split(`'nonce-${nonce}'`).length - 1;
       expect(occurrences).toBe(1);
     });
+
+    it('should reject CSP nonce and directive injection attempts', () => {
+      expect(() => buildStrictCSP("a' 'unsafe-eval")).toThrow(/Invalid CSP nonce/);
+      expect(() => buildCSP({ 'script-src': ["'self'; evil"] })).toThrow(/unsafe header/);
+      expect(buildPermissionsPolicy({ camera: ['*'] })).toBe('camera=*');
+    });
   });
 
   describe('parseCSPReport', () => {
