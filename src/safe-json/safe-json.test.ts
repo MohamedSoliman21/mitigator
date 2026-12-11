@@ -18,9 +18,25 @@ describe('Safe JSON Module', () => {
       expect(Object.hasOwn(result, 'prototype')).toBe(false);
     });
 
-    it('should throw error if max depth exceeded', () => {
+    it('should throw error if max depth exceeded (including 5000-deep payloads without stack overflow)', () => {
       const deep = '{"a":{"a":{"a":{"a":{"a":{"a":{"a":1}}}}}}}'; // Depth 7
       expect(() => parse(deep, 5)).toThrow('Security Error: JSON depth limit exceeded');
+
+      const extreme = '['.repeat(5000) + ']'.repeat(5000);
+      expect(() => parse(extreme, 10)).toThrow('Security Error: JSON depth limit exceeded');
+    });
+
+    it('should handle circular objects in getDepth and containsPollution without stack overflow', () => {
+      const cyc: Record<string, unknown> = { a: 1 };
+      cyc.self = cyc;
+      expect(getDepth(cyc)).toBe(1);
+      expect(containsPollution(cyc)).toBe(false);
+
+      const nonEnum = Object.defineProperty({}, '__proto__', {
+        value: { x: 1 },
+        enumerable: false,
+      });
+      expect(containsPollution(nonEnum)).toBe(true);
     });
   });
 
