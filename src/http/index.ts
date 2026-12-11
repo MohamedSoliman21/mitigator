@@ -1,5 +1,6 @@
 import { createHash, randomInt, randomBytes } from 'node:crypto';
 import * as dns from 'node:dns';
+import * as http from 'node:http';
 import type { IncomingHttpHeaders } from 'node:http';
 import * as https from 'node:https';
 import { isIP } from 'node:net';
@@ -178,6 +179,7 @@ const isReservedIPv4Range = (a: number, b: number, c: number): boolean => {
   if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
   if (a === 192 && b === 168) return true; // RFC 1918
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // 6to4 Relay Anycast (RFC 7526)
   if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking (RFC 2544)
   if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
   if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
@@ -225,9 +227,14 @@ const hextetsToIPv4 = (hi: number, lo: number): string =>
   `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
 
 const isPrivateEmbeddedIPv6 = (h: number[]): boolean | null => {
-  const allZeroPrefix5 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+  const allZeroPrefix4 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0;
+  const allZeroPrefix5 = allZeroPrefix4 && h[4] === 0;
   if (allZeroPrefix5 && h[5] === 0 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) return true;
   if (allZeroPrefix5 && (h[5] === 0xffff || h[5] === 0)) {
+    return isPrivateIPv4(hextetsToIPv4(h[6], h[7]));
+  }
+  // RFC 2765 SIIT IPv4-translated (::ffff:0:0:0/96)
+  if (allZeroPrefix4 && h[4] === 0xffff && h[5] === 0) {
     return isPrivateIPv4(hextetsToIPv4(h[6], h[7]));
   }
   if (h[0] === 0x0064 && h[1] === 0xff9b) {
@@ -239,6 +246,8 @@ const isPrivateEmbeddedIPv6 = (h: number[]): boolean | null => {
   if (h[0] === 0x2002) {
     return isPrivateIPv4(hextetsToIPv4(h[1], h[2]));
   }
+  // Teredo (2001:0000::/32) — block unconditionally (tunnels obfuscated IPv4)
+  if (h[0] === 0x2001 && h[1] === 0x0000) return true;
   return null;
 };
 
@@ -250,8 +259,12 @@ const isPrivateIPv6 = (normalized: string): boolean => {
   if (embeddedResult !== null) return embeddedResult;
 
   if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true; // 100::/64 Discard
+  if (h[0] === 0x2001 && h[1] === 0x0db8) return true; // 2001:db8::/32 Documentation
+  if (h[0] === 0x2001 && h[1] === 0x0002 && h[2] === 0x0000) return true; // 2001:2::/48 Benchmarking
+  if (h[0] === 0x2001 && ((h[1] & 0xfff0) === 0x0010 || (h[1] & 0xfff0) === 0x0020)) return true; // ORCHID / ORCHIDv2
   if ((h[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique Local
   if ((h[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 Link-Local
+  if ((h[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 Deprecated Site-Local
   return (h[0] & 0xff00) === 0xff00; // ff00::/8 Multicast
 };
 
@@ -352,11 +365,47 @@ export interface SafeFetchOptions extends RequestInit, SafeOutboundUrlOptions {
   lookup?: ReturnType<typeof createSafeDnsLookup>;
 }
 
+const toNodeHeaders = (initHeaders?: HeadersInit): Record<string, string> => {
+  const out: Record<string, string> = {};
+  if (!initHeaders) return out;
+  new Headers(initHeaders).forEach((value, key) => {
+    out[key] = value;
+  });
+  return out;
+};
+
+const resolveAndPinDns = async (
+  bareHost: string,
+  lookup: ReturnType<typeof createSafeDnsLookup>,
+): Promise<dns.LookupAddress[]> => {
+  const ipVer = isIP(bareHost);
+  if (ipVer !== 0) {
+    return [{ address: bareHost, family: ipVer }];
+  }
+  return new Promise<dns.LookupAddress[]>((resolve, reject) => {
+    lookup(bareHost, { all: true }, (err, address, family) => {
+      if (err) return reject(err);
+      const list: dns.LookupAddress[] = Array.isArray(address)
+        ? address
+        : [{ address, family: family ?? isIP(address) }];
+      if (list.length === 0 || list.some((a) => isPrivateOrInternalIP(a.address))) {
+        return reject(
+          new Error(
+            `Security Error: DNS resolution for "${bareHost}" returned a private/internal IP.`,
+          ),
+        );
+      }
+      resolve(list);
+    });
+  });
+};
+
 /**
- * SSRF-hardened wrapper around `fetch()`.
- * Validates the URL, resolves DNS via `createSafeDnsLookup()` to block private/internal IPs,
- * blocks redirects, enforces a full-lifecycle timeout (headers + body), and caps response
- * body size on both `Content-Length` and streamed chunks.
+ * SSRF-hardened HTTP(S) client returning a standard Web `Response`.
+ * Validates the URL, resolves DNS once via `createSafeDnsLookup()` and pins the socket
+ * directly to the validated IP(s) (eliminating DNS rebinding TOCTOU), blocks redirects,
+ * enforces a full-lifecycle timeout (headers + body), and caps response body size on both
+ * `Content-Length` and streamed chunks.
  */
 export const safeFetch = async (url: string, options: SafeFetchOptions = {}): Promise<Response> => {
   const {
@@ -366,20 +415,27 @@ export const safeFetch = async (url: string, options: SafeFetchOptions = {}): Pr
     maxBytes = 5 * 1024 * 1024,
     lookup = createSafeDnsLookup(),
     signal: callerSignal,
-    ...fetchInit
+    method = 'GET',
+    headers: initHeaders,
+    body,
   } = options;
   const parsed = validateSafeOutboundUrl(url, { allowHttp, allowedHosts });
-
-  // Resolve DNS before connecting to block hostnames that point to private/internal IPs
   const bareHost = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (isIP(bareHost) === 0) {
-    await new Promise<void>((resolve, reject) => {
-      lookup(bareHost, { all: true }, (err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-  }
+  const pinnedAddresses = await resolveAndPinDns(bareHost, lookup);
+
+  const pinnedLookup = (
+    _hostname: string,
+    opts: dns.LookupOptions | DnsLookupCallback,
+    cb?: DnsLookupCallback,
+  ): void => {
+    const callback = typeof opts === 'function' ? opts : cb!;
+    const wantsAll = typeof opts === 'object' && opts !== null && Boolean(opts.all);
+    if (wantsAll) {
+      callback(null, pinnedAddresses);
+    } else {
+      callback(null, pinnedAddresses[0].address, pinnedAddresses[0].family);
+    }
+  };
 
   const controller = new AbortController();
   const timer = setTimeout(
@@ -390,68 +446,104 @@ export const safeFetch = async (url: string, options: SafeFetchOptions = {}): Pr
     ? AbortSignal.any([callerSignal, controller.signal])
     : controller.signal;
 
-  try {
-    const response = await fetch(parsed.toString(), {
-      ...fetchInit,
-      redirect: 'error',
+  return new Promise<Response>((resolve, reject) => {
+    const isHttps = parsed.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const reqHeaders = toNodeHeaders(initHeaders);
+    const reqOptions: https.RequestOptions = {
+      protocol: parsed.protocol,
+      hostname: bareHost,
+      port: parsed.port || (isHttps ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method,
+      headers: reqHeaders,
+      lookup: pinnedLookup as unknown as https.RequestOptions['lookup'],
       signal: combinedSignal,
-    });
+      ...(isHttps ? { servername: bareHost, rejectUnauthorized: true } : {}),
+    };
 
-    const contentLength = response.headers.get('content-length');
-    if (contentLength && Number.parseInt(contentLength, 10) > maxBytes) {
-      await response.body?.cancel();
-      clearTimeout(timer);
-      throw new Error(
-        `Security Error: Response exceeds maximum allowed size of ${maxBytes} bytes.`,
-      );
-    }
+    const req = transport.request(reqOptions, (res) => {
+      const status = res.statusCode ?? 500;
+      if (status >= 300 && status < 400 && res.headers.location) {
+        res.resume();
+        clearTimeout(timer);
+        reject(new Error('Security Error: Redirects are blocked by safeFetch.'));
+        return;
+      }
 
-    if (!response.body) {
-      clearTimeout(timer);
-      return response;
-    }
+      const contentLengthHeader = res.headers['content-length'];
+      if (contentLengthHeader && Number.parseInt(String(contentLengthHeader), 10) > maxBytes) {
+        res.destroy();
+        clearTimeout(timer);
+        reject(
+          new Error(`Security Error: Response exceeds maximum allowed size of ${maxBytes} bytes.`),
+        );
+        return;
+      }
 
-    let bytesRead = 0;
-    const reader = response.body.getReader();
-    const limitedStream = new ReadableStream<Uint8Array>({
-      async pull(streamController) {
-        try {
-          const { done, value } = await reader.read();
-          if (done) {
+      const webHeaders = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) webHeaders.append(k, item);
+        } else {
+          webHeaders.set(k, v);
+        }
+      }
+
+      let bytesRead = 0;
+      const limitedStream = new ReadableStream<Uint8Array>({
+        start(streamController) {
+          res.on('data', (chunk: Buffer) => {
+            bytesRead += chunk.byteLength;
+            if (bytesRead > maxBytes) {
+              clearTimeout(timer);
+              res.destroy();
+              streamController.error(
+                new Error(
+                  `Security Error: Response exceeds maximum allowed size of ${maxBytes} bytes.`,
+                ),
+              );
+              return;
+            }
+            streamController.enqueue(new Uint8Array(chunk));
+          });
+          res.on('end', () => {
             clearTimeout(timer);
             streamController.close();
-            return;
-          }
-          bytesRead += value.byteLength;
-          if (bytesRead > maxBytes) {
+          });
+          res.on('error', (err) => {
             clearTimeout(timer);
-            await reader.cancel();
-            streamController.error(
-              new Error(
-                `Security Error: Response exceeds maximum allowed size of ${maxBytes} bytes.`,
-              ),
-            );
-            return;
-          }
-          streamController.enqueue(value);
-        } catch (err) {
+            streamController.error(err);
+          });
+        },
+        cancel() {
           clearTimeout(timer);
-          streamController.error(err);
-        }
-      },
-      async cancel(reason) {
-        clearTimeout(timer);
-        await reader.cancel(reason);
-      },
+          res.destroy();
+        },
+      });
+
+      resolve(
+        new Response(limitedStream, {
+          status,
+          statusText: res.statusMessage ?? '',
+          headers: webHeaders,
+        }),
+      );
     });
 
-    return new Response(limitedStream, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
+    req.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
     });
-  } catch (err) {
-    clearTimeout(timer);
-    throw err;
-  }
+
+    if (body !== undefined && body !== null) {
+      if (typeof body === 'string' || Buffer.isBuffer(body)) {
+        req.write(body);
+      } else if (body instanceof Uint8Array) {
+        req.write(Buffer.from(body));
+      }
+    }
+    req.end();
+  });
 };
