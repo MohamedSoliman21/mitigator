@@ -91,7 +91,7 @@
     "access": "public"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
     "build": "npm run typecheck && tsup",
     "watch": "tsup --watch",
     "prepublishOnly": "npm run build",

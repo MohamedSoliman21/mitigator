@@ -9,6 +9,24 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- **SSRF DNS Rebinding Fix (`http`)**: Refactored `safeFetch()` to pin socket connections to the exact IP address(es) validated by `createSafeDnsLookup()` (preserving TLS SNI) and expanded `isPrivateOrInternalIP()` with full RFC 6890 IPv4/IPv6 ranges (`192.88.99.0/24`, `::ffff:0:0:0/96`, Teredo `2001:0000::/32`, `2001:db8::/32`, `2001:2::/48`, `2001:10::/28`, `2001:20::/28`, `fec0::/10`).
+- **Prototype Pollution Fix (`safe-merge`)**: Fixed `safeMerge.merge()` leaving nested `__proto__`/`constructor`/`prototype` keys intact when target keys were missing or non-object, fixed DAG shared-reference false positives, preserved built-in instances, made `deepFreeze` cycle-safe, and added `safe-merge.test.ts`.
+- **CSRF, JWT & Strict Hex Validation (`auth`, `crypto`)**: Enforced strict hex decoding across `verifyCSRF`, `verifyHmacResponse`, `verifyWebhookSignature`, `verifyApiKey`, `verifyPassword`, `decryptSession`, and `decryptSessionWithKeyring`. Enforced 32-byte minimum CSRF tokens, rejected empty secrets, eliminated `sessionId!token` delimiter ambiguity, fixed JWT `exp: 0`/non-numeric/empty-secret/`HS1` bypasses, added RFC 7519 array `aud` support, and hardened webhook multi-`v1` + binary payload verification.
+- **WOTS Reuse Guard Hardening (`crypto`)**: Enforced strict 32-byte hex decoding and canonical byte fingerprinting in `signPQC()` to close case-sensitivity reuse bypasses; marked custom WOTS `@deprecated` for removal in `v3.0.0`.
+- **Session Rotation TTL Preservation (`crypto`)**: Fixed `rotateSession()` preserving original `exp` timestamps unless `options.ttlMs` overrides them.
+- **Fastify Encapsulation & Fetch IP Spoofing (`presets`)**: Attached `Symbol.for('skip-override') = true` to `fastifyPlugin()`, defaulted `fetchMiddleware` `trustedProxyHops` to `0`, fixed `NestJsMitigatorMiddleware.configure({ rateLimit: false })`, and hardened `SecureLoggerChain` to hash redacted payloads with CRLF sanitization and optional HMAC key.
+- **Filesystem Hardening (`fs`)**: Fixed `sanitizeFilename()` dot-space traversal (`'. .. .'`), stripped Windows ADS/illegal characters, hardened `safeRead()` to FD-based `O_NOFOLLOW` + streaming `maxBytes`, added offset-aware `MAGIC_SIGNATURES` (`MP4`, `WEBP`, `WAV`) + `bytesRead` verification, and hardened `validateArchiveEntries()` against `NaN`, symlinks, and total-size bombs.
+- **DOM Clobbering, CSP Injection & DoS Protections (`sanitize`, `headers`, `safe-json`, `validate`, `utils`)**: Replaced `preventDOMClobbering()` regex with a tag-aware attribute scanner, added CSP/Permissions-Policy injection validation, added `maxBytes` + linear pre-parse depth scanning to `safeJson.parse()`, and added circular-reference protection to `scanForSecrets()`, `redact()`, `getDepth()`, and `containsPollution()`.
+- **Distributed Rate Limiting & CJS Telemetry (`rate-limit`, `telemetry`)**: Added atomic Lua `eval` support and `node-redis` v4 result handling to `RedisStore`; anchored the telemetry provider on `globalThis[Symbol.for('mitigator.telemetry.provider.v1')]` with `try/catch` isolation.
+- **CLI Scanner Fixes (`mitigator-audit`)**: Fixed `.env`/`.env.*` and `.json` secret scanning, switched to `lstatSync` to prevent symlink loops, and replaced regex comment stripping with a string-aware stripper.
+
+### Added
+
+- **OWASP-Strength Password Hashing (`crypto`)**: Added `hashPasswordPHC()` and `verifyPasswordPHC()` using OWASP `scrypt` defaults (`N=131072, r=8, p=1`) in self-describing PHC format.
+- **Quality Gates**: Added `vitest.config.ts` and `tsconfig.test.json` to typecheck all test suites.
+
 ---
 
 ## [2.0.1] — 2026-12-01
@@ -272,7 +290,8 @@ count: 0`) from "HIBP API was unreachable" (`apiAvailable: false`).
 - 200 unit tests across all modules. 100% line coverage.
 - GitHub Actions CI with Node.js 18/20/22 matrix, lint, format check, build, and coverage.
 
-[Unreleased]: https://github.com/MohamedSoliman21/mitigator/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/MohamedSoliman21/mitigator/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/MohamedSoliman21/mitigator/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/MohamedSoliman21/mitigator/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/MohamedSoliman21/mitigator/compare/v1.0.6...v1.1.0
 [1.0.6]: https://github.com/MohamedSoliman21/mitigator/compare/v1.0.5...v1.0.6
