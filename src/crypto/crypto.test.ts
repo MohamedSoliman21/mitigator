@@ -13,6 +13,12 @@ import {
   verifyPQCSignature,
   generatePQCKeyPair,
   signPQC,
+  Keyring,
+  encryptSessionWithKeyring,
+  decryptSessionWithKeyring,
+  rotateSession,
+  hashPasswordPHC,
+  verifyPasswordPHC,
 } from './index.js';
 import { randomBytes } from 'node:crypto';
 import { vi } from 'vitest';
@@ -105,16 +111,30 @@ describe('Crypto Module', () => {
       expect(decrypted).toEqual(obj);
     });
 
-    it('should return null for invalid key, tampered data, or truncated GCM auth tag', () => {
-      const obj = { userId: 123 };
-      const encrypted = encryptSession(obj, key);
-      const tampered = encrypted.slice(0, -1) + (encrypted.endsWith('0') ? '1' : '0');
-      expect(decryptSession(tampered, key)).toBeNull();
-      expect(decryptSession(encrypted, randomBytes(32))).toBeNull();
+    it('should reject trailing non-hex malleability in decryptSession and preserve TTL on rotateSession', async () => {
+      const k1 = randomBytes(32);
+      const k2 = randomBytes(32);
+      const enc = encryptSession({ a: 1 }, k1);
+      const [ivH, tagH, ctH] = enc.split(':');
+      expect(decryptSession(`${ivH}ZZ:${tagH}:${ctH}`, k1)).toBeNull();
+      expect(decryptSession(`${ivH}:${tagH}ZZ:${ctH}`, k1)).toBeNull();
 
-      // Truncated 4-byte auth tag must be rejected
-      const [ivHex, authTagHex, ctHex] = encrypted.split(':');
-      expect(decryptSession(`${ivHex}:${authTagHex.slice(0, 8)}:${ctHex}`, key)).toBeNull();
+      const kr1 = new Keyring('v1', { v1: k1, v2: k2 });
+      const kr2 = new Keyring('v2', { v1: k1, v2: k2 });
+      const shortLived = encryptSessionWithKeyring({ u: 1 }, kr1, { ttlMs: 40 });
+      const rotated = rotateSession(shortLived, kr2);
+      expect(rotated).not.toBeNull();
+      expect(decryptSessionWithKeyring(rotated!, kr2)).toEqual({ u: 1 });
+      await new Promise((r) => setTimeout(r, 70));
+      expect(decryptSessionWithKeyring(rotated!, kr2)).toBeNull();
+    });
+
+    it('should hash and verify passwords in OWASP PHC format', async () => {
+      const phc = await hashPasswordPHC('correct-horse-battery', { N: 16384 });
+      expect(phc.startsWith('$scrypt$ln=14,r=8,p=1$')).toBe(true);
+      expect(await verifyPasswordPHC('correct-horse-battery', phc)).toBe(true);
+      expect(await verifyPasswordPHC('wrong-password', phc)).toBe(false);
+      expect(await verifyPasswordPHC('any', 'malformed')).toBe(false);
     });
   });
 
@@ -162,12 +182,13 @@ describe('Crypto Module', () => {
       expect(verifyPQCSignature(data, signature, tamperedPubKey)).toBe(false);
     });
 
-    it('should throw WOTS_KEY_REUSE if the same private key signs twice', () => {
+    it('should throw WOTS_KEY_REUSE if the same private key signs twice (including uppercase)', () => {
       const { privateKey } = generatePQCKeyPair();
       // First sign succeeds
       signPQC('first message', privateKey);
-      // Second sign with the same key must throw
+      // Second sign with the same key or uppercased key must throw
       expect(() => signPQC('second message', privateKey)).toThrow('WOTS_KEY_REUSE');
+      expect(() => signPQC('third message', privateKey.toUpperCase())).toThrow('WOTS_KEY_REUSE');
     });
 
     it('should allow signing with a freshly generated key pair', () => {

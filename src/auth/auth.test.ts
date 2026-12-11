@@ -377,27 +377,37 @@ describe('Auth Module', () => {
       });
 
       // Wrong challenge
-      expect(verifyPasskeyRegistration(clientDataJSON, generatePasskeyChallenge()).verified).toBe(
-        false,
-      );
+      expect(
+        verifyPasskeyRegistration(clientDataJSON, generatePasskeyChallenge(), 'https://example.com')
+          .verified,
+      ).toBe(false);
       // Wrong type
       const wrongTypeJSON = JSON.stringify({
         type: 'webauthn.get',
         challenge,
         origin: 'https://example.com',
       });
-      expect(verifyPasskeyRegistration(wrongTypeJSON, challenge).verified).toBe(false);
+      expect(
+        verifyPasskeyRegistration(wrongTypeJSON, challenge, 'https://example.com').verified,
+      ).toBe(false);
       // Wrong origin
       expect(
         verifyPasskeyRegistration(clientDataJSON, challenge, 'https://different.com').verified,
       ).toBe(false);
       // Invalid JSON (and not valid base64url either)
-      expect(verifyPasskeyRegistration('{invalid-not-base64url!!!', challenge).verified).toBe(
-        false,
-      );
+      expect(
+        verifyPasskeyRegistration('{invalid-not-base64url!!!', challenge, 'https://example.com')
+          .verified,
+      ).toBe(false);
       // Empty challenge in clientData should fail (zero-length guard)
-      const emptyChallJSON = JSON.stringify({ type: 'webauthn.create', challenge: '' });
-      expect(verifyPasskeyRegistration(emptyChallJSON, challenge).verified).toBe(false);
+      const emptyChallJSON = JSON.stringify({
+        type: 'webauthn.create',
+        challenge: '',
+        origin: 'https://example.com',
+      });
+      expect(
+        verifyPasskeyRegistration(emptyChallJSON, challenge, 'https://example.com').verified,
+      ).toBe(false);
     });
 
     it('should parse authenticatorData with attested credential data', () => {
@@ -757,6 +767,60 @@ describe('Auth Module', () => {
       expect(verifyApiKey(key, hash)).toBe(true);
       expect(verifyApiKey('wrong_key', hash)).toBe(false);
       expect(verifyApiKey(key, 'badhash')).toBe(false);
+      expect(verifyApiKey(key, `${hash}ZZZZ`)).toBe(false);
+      expect(verifyApiKey('', hash)).toBe(false);
+    });
+  });
+
+  describe('v2.1.0 Security Regressions', () => {
+    it('should reject non-hex, short, trailing-garbage, and empty-secret CSRF tokens', () => {
+      expect(verifyCSRF('aaINVALID1', 'aaDIFFERENT2')).toBe(false);
+      expect(verifyCSRF('aa', 'aa')).toBe(false);
+      expect(() => generateCSRF('')).toThrow(TypeError);
+      const signed = generateCSRF('csrf-secret', 'session-1');
+      expect(verifyCSRF(signed.token, signed.cookieValue, 'csrf-secret', 'session-1')).toBe(true);
+      expect(
+        verifyCSRF(signed.token, `${signed.cookieValue}ZZZZ`, 'csrf-secret', 'session-1'),
+      ).toBe(false);
+      expect(verifyCSRF(signed.token, signed.cookieValue, 'csrf-secret', 'session-2')).toBe(false);
+      // Delimiter collision attempt using '!' in providedToken must fail strict hex check
+      expect(verifyCSRF(`B!${signed.token}`, signed.cookieValue, 'csrf-secret', 'userA')).toBe(
+        false,
+      );
+    });
+
+    it('should reject JWT exp=0, non-numeric exp, empty secret, HS1, and accept array aud', () => {
+      expect(() => signJwt({ sub: '1' }, '')).toThrow(TypeError);
+      expect(isJwtValid('a.b.c', '')).toBe(false);
+
+      const exp0 = signJwt({ sub: '1', exp: 0 }, 'sec');
+      expect(isJwtValid(exp0, 'sec')).toBe(false);
+
+      const expStr = signJwt({ sub: '1', exp: 'not-a-number' }, 'sec');
+      expect(isJwtValid(expStr, 'sec')).toBe(false);
+
+      const h1 = Buffer.from(JSON.stringify({ alg: 'HS1', typ: 'JWT' })).toString('base64url');
+      const p1 = Buffer.from(JSON.stringify({ sub: '1' })).toString('base64url');
+      const s1 = crypto.createHmac('sha1', 'sec').update(`${h1}.${p1}`).digest('base64url');
+      expect(isJwtValid(`${h1}.${p1}.${s1}`, 'sec', 'HS1')).toBe(false);
+
+      const audArrTok = signJwt({ sub: '1', aud: ['api', 'web'] }, 'sec');
+      expect(verifyAndDecodeJwt(audArrTok, 'sec', { audience: 'api' })?.sub).toBe('1');
+      expect(verifyAndDecodeJwt(audArrTok, 'sec', { audience: 'other' })).toBeNull();
+    });
+
+    it('should harden webhook verification against trailing non-hex, junk timestamps, and multi-v1', () => {
+      const payload = Buffer.from([0x80, 0xff, 0x00, 0x41]);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const validHeader = signWebhookPayload(payload, 'whsec_1', nowSec);
+      expect(verifyWebhookSignature(payload, validHeader, 'whsec_1')).toBe(true);
+      expect(verifyWebhookSignature(payload, `${validHeader}ZZZZ`, 'whsec_1')).toBe(false);
+      expect(verifyWebhookSignature(payload, validHeader.replace(',', 'junk,'), 'whsec_1')).toBe(
+        false,
+      );
+      // Multi-v1 rotation header
+      const multiHeader = `t=${nowSec},v1=${'0'.repeat(64)},${validHeader.split(',')[1]}`;
+      expect(verifyWebhookSignature(payload, multiHeader, 'whsec_1')).toBe(true);
     });
   });
 });

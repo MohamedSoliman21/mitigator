@@ -1,5 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { randomBytes, timingSafeEqual, createHmac, createHash, sign, verify } from 'node:crypto';
+import { parse as safeJsonParse } from '../safe-json/index.js';
+import { decodeHexStrict } from '../utils/hex.js';
 
 /**
  * Basic authentication helper (RFC 7617).
@@ -79,10 +81,10 @@ export const generateHmacChallenge = (userSalt: string): string => {
  * @param secret    - The shared secret known to the server.
  */
 export const verifyHmacResponse = (challenge: string, proof: string, secret: string): boolean => {
-  const expected = createHmac('sha256', secret).update(challenge).digest('hex');
-  const proofBuf = Buffer.from(proof, 'hex');
-  const expectedBuf = Buffer.from(expected, 'hex');
-  if (proofBuf.length !== expectedBuf.length) return false;
+  if (!secret) return false;
+  const proofBuf = decodeHexStrict(proof, 32);
+  if (!proofBuf) return false;
+  const expectedBuf = createHmac('sha256', secret).update(challenge).digest();
   return timingSafeEqual(proofBuf, expectedBuf);
 };
 
@@ -109,6 +111,9 @@ export const isHoneyToken = (token: string, prefix: string = 'sk'): boolean => {
  *   Cookie pattern), protecting against subdomain cookie-tossing.
  */
 export const generateCSRF = (secret?: string, sessionId?: string) => {
+  if (secret !== undefined && secret.length === 0) {
+    throw new TypeError('Mitigator: CSRF secret cannot be an empty string.');
+  }
   const token = randomBytes(32).toString('hex');
   const message = sessionId !== undefined ? `${sessionId}!${token}` : token;
   const cookieValue = secret ? createHmac('sha256', secret).update(message).digest('hex') : token;
@@ -122,14 +127,38 @@ export const verifyCSRF = (
   sessionId?: string,
 ): boolean => {
   if (!providedToken || !cookieToken) return false;
+  if (secret !== undefined && secret.length === 0) return false;
+
+  // Enforce strict hex token of at least 32 bytes (64 hex chars), eliminating both
+  // Buffer.from(..., 'hex') truncation bypasses and sessionId!token delimiter ambiguity.
+  const providedBuf = decodeHexStrict(providedToken);
+  if (!providedBuf || providedBuf.length < 32) return false;
+
   const message = sessionId !== undefined ? `${sessionId}!${providedToken}` : providedToken;
-  const expectedCookie = secret
-    ? createHmac('sha256', secret).update(message).digest('hex')
-    : providedToken;
-  const expectedBuf = Buffer.from(expectedCookie, 'hex');
-  const cookieBuf = Buffer.from(cookieToken, 'hex');
-  if (expectedBuf.length === 0 || expectedBuf.length !== cookieBuf.length) return false;
+  const expectedBuf = secret ? createHmac('sha256', secret).update(message).digest() : providedBuf;
+  const cookieBuf = decodeHexStrict(cookieToken, expectedBuf.length);
+  if (!cookieBuf) return false;
   return timingSafeEqual(expectedBuf, cookieBuf);
+};
+
+const ALLOWED_JWT_ALGORITHMS = new Set([
+  'HS256',
+  'HS384',
+  'HS512',
+  'RS256',
+  'RS384',
+  'RS512',
+  'ES256',
+  'ES384',
+  'ES512',
+]);
+
+const isNonEmptyKey = (key: string | Buffer): boolean => {
+  return Buffer.isBuffer(key) ? key.length > 0 : typeof key === 'string' && key.length > 0;
+};
+
+const isPlainRecord = (val: unknown): val is Record<string, unknown> => {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
 };
 
 /**
@@ -146,22 +175,38 @@ export const isJwtValid = (
   algorithm: string = 'HS256',
 ): boolean => {
   try {
+    if (!ALLOWED_JWT_ALGORITHMS.has(algorithm) || !isNonEmptyKey(secretOrPublicKey)) {
+      return false;
+    }
+
     const parts = token.split('.');
     if (parts.length !== 3) return false;
 
     const [headerB64, payloadB64, signatureB64] = parts;
 
-    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
-    if (!header.alg || header.alg.toLowerCase() === 'none' || header.alg !== algorithm)
+    const header = safeJsonParse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    if (!isPlainRecord(header) || typeof header.alg !== 'string' || header.alg !== algorithm) {
       return false;
+    }
 
-    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    const payload = safeJsonParse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (!isPlainRecord(payload)) return false;
+
     const nowSec = Math.floor(Date.now() / 1000);
     const clockToleranceSec = 60; // 60s tolerance for clock skew
 
-    if (payload.exp && nowSec >= payload.exp) return false;
-    if (payload.nbf && nowSec + clockToleranceSec < payload.nbf) return false;
-    if (payload.iat && nowSec + clockToleranceSec < payload.iat) return false;
+    if (payload.exp !== undefined) {
+      if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) return false;
+      if (nowSec >= payload.exp) return false;
+    }
+    if (payload.nbf !== undefined) {
+      if (typeof payload.nbf !== 'number' || !Number.isFinite(payload.nbf)) return false;
+      if (nowSec + clockToleranceSec < payload.nbf) return false;
+    }
+    if (payload.iat !== undefined) {
+      if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat)) return false;
+      if (nowSec + clockToleranceSec < payload.iat) return false;
+    }
 
     // Verify signature
     const dataToSign = `${headerB64}.${payloadB64}`;
@@ -175,7 +220,7 @@ export const isJwtValid = (
     } else if (algorithm.startsWith('RS')) {
       const hashAlg = algorithm.replace('RS', 'sha');
       return verify(hashAlg, Buffer.from(dataToSign), secretOrPublicKey, signatureBuffer);
-    } else if (algorithm.startsWith('ES')) {
+    } else {
       const hashAlg = algorithm.replace('ES', 'sha');
       // RFC 7518 §3.4: ECDSA JWT signatures are the raw R||S concatenation (IEEE P1363),
       // not ASN.1 DER, which is Node's default for `verify`.
@@ -186,8 +231,6 @@ export const isJwtValid = (
         signatureBuffer,
       );
     }
-
-    return false;
   } catch {
     return false;
   }
@@ -578,6 +621,9 @@ export const signJwt = (
   secretOrPrivateKey: string | Buffer,
   options: SignJwtOptions = {},
 ): string => {
+  if (!isNonEmptyKey(secretOrPrivateKey)) {
+    throw new TypeError('Mitigator: JWT signing secret/key cannot be empty.');
+  }
   const { algorithm = 'HS256', expiresInSec, issuer, audience, subject, jwtId } = options;
   const nowSec = Math.floor(Date.now() / 1000);
   const claims: Record<string, unknown> = {
@@ -632,9 +678,16 @@ export const verifyAndDecodeJwt = <T extends Record<string, unknown> = Record<st
   const { algorithm = 'HS256', issuer, audience } = options;
   if (!isJwtValid(token, secretOrPublicKey, algorithm)) return null;
   try {
-    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8')) as T;
+    const payload = safeJsonParse<T>(
+      Buffer.from(token.split('.')[1], 'base64url').toString('utf8'),
+    );
     if (issuer !== undefined && payload.iss !== issuer) return null;
-    if (audience !== undefined && payload.aud !== audience) return null;
+    if (audience !== undefined) {
+      const audMatches = Array.isArray(payload.aud)
+        ? payload.aud.includes(audience)
+        : payload.aud === audience;
+      if (!audMatches) return null;
+    }
     return payload;
   } catch {
     return null;
@@ -649,13 +702,19 @@ export const signWebhookPayload = (
   secret: string,
   timestampSec: number = Math.floor(Date.now() / 1000),
 ): string => {
-  const signedContent = `${timestampSec}.${Buffer.isBuffer(payload) ? payload.toString('utf8') : payload}`;
-  const sig = createHmac('sha256', secret).update(signedContent).digest('hex');
+  if (!secret) {
+    throw new TypeError('Mitigator: Webhook signing secret cannot be empty.');
+  }
+  const hmac = createHmac('sha256', secret);
+  hmac.update(`${timestampSec}.`);
+  hmac.update(payload);
+  const sig = hmac.digest('hex');
   return `t=${timestampSec},v1=${sig}`;
 };
 
 /**
  * Verifies a timestamped webhook signature (`t=<ts>,v1=<hex>`) with replay-window protection.
+ * Supports multiple `v1=` signatures for zero-downtime secret rotation and binary `Buffer` payloads.
  */
 export const verifyWebhookSignature = (
   payload: string | Buffer,
@@ -664,25 +723,38 @@ export const verifyWebhookSignature = (
   toleranceSec: number = 300,
 ): boolean => {
   try {
-    const parts = Object.fromEntries(
-      signatureHeader.split(',').map((part) => {
-        const [k, v] = part.split('=');
-        return [k?.trim(), v?.trim()];
-      }),
-    );
-    const ts = Number.parseInt(parts.t || '', 10);
-    const sigHex = parts.v1;
-    if (!Number.isFinite(ts) || !sigHex) return false;
+    if (!secret || !signatureHeader) return false;
+
+    let tStr: string | undefined;
+    const v1Sigs: string[] = [];
+    for (const part of signatureHeader.split(',')) {
+      const eqIdx = part.indexOf('=');
+      if (eqIdx === -1) continue;
+      const k = part.slice(0, eqIdx).trim();
+      const v = part.slice(eqIdx + 1).trim();
+      if (k === 't') tStr = v;
+      else if (k === 'v1' && v) v1Sigs.push(v);
+    }
+
+    if (!tStr || !/^\d+$/.test(tStr) || v1Sigs.length === 0) return false;
+    const ts = Number.parseInt(tStr, 10);
+    if (!Number.isSafeInteger(ts)) return false;
 
     const nowSec = Math.floor(Date.now() / 1000);
     if (Math.abs(nowSec - ts) > toleranceSec) return false;
 
-    const signedContent = `${ts}.${Buffer.isBuffer(payload) ? payload.toString('utf8') : payload}`;
-    const expected = createHmac('sha256', secret).update(signedContent).digest('hex');
-    const sigBuf = Buffer.from(sigHex, 'hex');
-    const expectedBuf = Buffer.from(expected, 'hex');
-    if (sigBuf.length !== expectedBuf.length) return false;
-    return timingSafeEqual(sigBuf, expectedBuf);
+    const hmac = createHmac('sha256', secret);
+    hmac.update(`${ts}.`);
+    hmac.update(payload);
+    const expectedBuf = hmac.digest();
+
+    for (const sigHex of v1Sigs) {
+      const sigBuf = decodeHexStrict(sigHex, expectedBuf.length);
+      if (sigBuf && timingSafeEqual(sigBuf, expectedBuf)) {
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
@@ -706,8 +778,9 @@ export const hashApiKey = (apiKey: string): string => {
  * Verifies an API key against a stored SHA-256 hash using `timingSafeEqual`.
  */
 export const verifyApiKey = (apiKey: string, storedHash: string): boolean => {
-  const actualBuf = Buffer.from(hashApiKey(apiKey), 'hex');
-  const storedBuf = Buffer.from(storedHash, 'hex');
-  if (actualBuf.length !== storedBuf.length) return false;
+  if (!apiKey) return false;
+  const storedBuf = decodeHexStrict(storedHash, 32);
+  if (!storedBuf) return false;
+  const actualBuf = createHash('sha256').update(apiKey).digest();
   return timingSafeEqual(actualBuf, storedBuf);
 };

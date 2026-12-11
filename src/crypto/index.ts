@@ -19,8 +19,16 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { cpus } from 'node:os';
 import { getTelemetryProvider } from '../utils/telemetry.js';
+import { parse as safeJsonParse } from '../safe-json/index.js';
+import { decodeHexStrict } from '../utils/hex.js';
+import type { ScryptOptions } from 'node:crypto';
 
-const scryptAsync = promisify(scrypt);
+const scryptAsync = promisify(scrypt) as (
+  password: string | Buffer,
+  salt: string | Buffer,
+  keylen: number,
+  options?: ScryptOptions,
+) => Promise<Buffer>;
 
 // Dynamically construct filename for pure ES module runtime compatibility
 const getFilename = (): string => {
@@ -282,15 +290,16 @@ export const decryptSession = <T = unknown>(sessionStr: string, key: string | Bu
     const parts = sessionStr.split(':');
     if (parts.length !== 3) return null;
     const [ivHex, authTagHex, encrypted] = parts;
-    const keyBuffer = Buffer.isBuffer(key) ? key : Buffer.from(key, 'hex');
-    const iv = Buffer.from(ivHex, 'hex');
-    const authTag = Buffer.from(authTagHex, 'hex');
-    if (iv.length !== 12 || authTag.length !== 16) return null;
+    const keyBuffer = Buffer.isBuffer(key) ? key : decodeHexStrict(key, 32);
+    const iv = decodeHexStrict(ivHex, 12);
+    const authTag = decodeHexStrict(authTagHex, 16);
+    const ctBuf = decodeHexStrict(encrypted);
+    if (!keyBuffer || !iv || !authTag || !ctBuf) return null;
     const decipher = createDecipheriv('aes-256-gcm', keyBuffer, iv, { authTagLength: 16 });
     decipher.setAuthTag(authTag);
-    let decrypted = decipher.update(encrypted, 'hex', 'utf8');
+    let decrypted = decipher.update(ctBuf, undefined, 'utf8');
     decrypted += decipher.final('utf8');
-    return JSON.parse(decrypted) as T;
+    return safeJsonParse<T>(decrypted);
   } catch {
     return null;
   }
@@ -314,18 +323,10 @@ const _usedWotsKeys = new Set<string>();
 /**
  * Generates a Winternitz One-Time Signature (WOTS) key pair for post-quantum signing.
  *
+ * @deprecated Scheduled for removal in v3.0.0. Textbook unrandomized WOTS is stateful and
+ * non-standard; migrate to Node.js native ML-DSA (FIPS 204) or `@noble/post-quantum`.
+ *
  * @returns An object with `publicKey` and `privateKey` as semicolon-delimited hex strings.
- *
- * @example
- * const { publicKey, privateKey } = generatePQCKeyPair();
- * const signature = signPQC('my message', privateKey);
- * const valid = verifyPQCSignature('my message', signature, publicKey); // true
- *
- * @caution **ONE-TIME USE ONLY.**
- * WOTS is a one-time signature scheme. Each `privateKey` **must only be used to sign
- * a single message**. Signing a second message with the same key reveals partial private
- * key material, completely breaking the security of the scheme. Always generate a new
- * key pair for each message you need to sign.
  */
 export const generatePQCKeyPair = (): { publicKey: string; privateKey: string } => {
   const privKeyParts: string[] = [];
@@ -349,14 +350,7 @@ export const generatePQCKeyPair = (): { publicKey: string; privateKey: string } 
 /**
  * Signs a message using a Winternitz One-Time Signature (WOTS) private key.
  *
- * @param data          - The message or data to sign.
- * @param privateKeyStr - The private key string returned by `generatePQCKeyPair`.
- *
- * @throws {Error} If `privateKeyStr` is invalid (wrong number of key parts).
- * @throws {Error} If this private key has already been used to sign a message
- *                 (`WOTS_KEY_REUSE`). Generate a fresh key pair for each message.
- *
- * @caution **ONE-TIME USE ONLY.** See `generatePQCKeyPair` for the full warning.
+ * @deprecated Scheduled for removal in v3.0.0. Migrate to ML-DSA (FIPS 204) or `@noble/post-quantum`.
  */
 export const signPQC = (data: string | Buffer, privateKeyStr: string): string => {
   const msgHash = createHash('sha256').update(data).digest();
@@ -378,10 +372,20 @@ export const signPQC = (data: string | Buffer, privateKeyStr: string): string =>
   const privParts = privateKeyStr.split(';');
   if (privParts.length !== WOTS_LEN) throw new Error('Invalid private key length.');
 
-  // Derive a stable fingerprint for this key from its first element to track reuse.
-  // We fingerprint the public key equivalent (hash chain end of part[0]) so that
-  // the fingerprint is independent of the private key bytes themselves.
-  const keyFingerprint = createHash('sha256').update(privParts[0]).digest('hex');
+  const decodedParts: Buffer[] = [];
+  for (const part of privParts) {
+    const buf = decodeHexStrict(part, 32);
+    if (!buf) throw new Error('Invalid private key encoding.');
+    decodedParts.push(buf);
+  }
+
+  // Derive a canonical fingerprint from the decoded public-key chain end of part[0]
+  // so case variations (toUpperCase) or trailing non-hex chars cannot bypass reuse detection.
+  let pubPart0 = decodedParts[0];
+  for (let j = 0; j < 15; j++) {
+    pubPart0 = createHash('sha256').update(pubPart0).digest();
+  }
+  const keyFingerprint = pubPart0.toString('hex');
   if (_usedWotsKeys.has(keyFingerprint)) {
     throw new Error(
       'WOTS_KEY_REUSE: This WOTS private key has already been used to sign a message. ' +
@@ -394,7 +398,7 @@ export const signPQC = (data: string | Buffer, privateKeyStr: string): string =>
   const sigParts: string[] = [];
   for (let i = 0; i < WOTS_LEN; i++) {
     const n = nibbles[i];
-    let current = Buffer.from(privParts[i], 'hex');
+    let current = decodedParts[i];
     for (let j = 0; j < n; j++) {
       current = createHash('sha256').update(current).digest();
     }
@@ -406,13 +410,7 @@ export const signPQC = (data: string | Buffer, privateKeyStr: string): string =>
 /**
  * Verifies a Winternitz One-Time Signature (WOTS) against a message and public key.
  *
- * This operation is safe to call multiple times for the same public key — verification
- * does not consume the key or leak any private key material.
- *
- * @param data      - The original message that was signed.
- * @param signature - The signature string returned by `signPQC`.
- * @param publicKey - The public key string returned by `generatePQCKeyPair`.
- * @returns `true` if the signature is valid for the given message and public key.
+ * @deprecated Scheduled for removal in v3.0.0. Migrate to ML-DSA (FIPS 204) or `@noble/post-quantum`.
  */
 export const verifyPQCSignature = (
   data: Buffer | string,
@@ -442,11 +440,12 @@ export const verifyPQCSignature = (
 
     for (let i = 0; i < WOTS_LEN; i++) {
       const n = nibbles[i];
-      let current = Buffer.from(sigParts[i], 'hex');
+      let current = decodeHexStrict(sigParts[i], 32);
+      const expected = decodeHexStrict(pubParts[i], 32);
+      if (!current || !expected) return false;
       for (let j = 0; j < 15 - n; j++) {
         current = createHash('sha256').update(current).digest();
       }
-      const expected = Buffer.from(pubParts[i], 'hex');
       if (!timingSafeEqual(current, expected)) return false;
     }
     return true;
@@ -456,27 +455,93 @@ export const verifyPQCSignature = (
 };
 
 /**
- * Password hashing.
+ * Password hashing using Node's `scrypt`.
+ * For new applications requiring OWASP 2024–2026 cost parameters (`N=131072`) with
+ * self-describing PHC format, prefer {@link hashPasswordPHC}.
  */
-export const hashPassword = async (password: string, salt?: string) => {
+export const hashPassword = async (password: string, salt?: string, options?: ScryptOptions) => {
   const actualSalt = salt || generateToken(16);
-  const derivedKey = (await scryptAsync(password, actualSalt, 64)) as Buffer;
+  const derivedKey = options
+    ? await scryptAsync(password, actualSalt, 64, options)
+    : await scryptAsync(password, actualSalt, 64);
   return { hash: derivedKey.toString('hex'), salt: actualSalt };
 };
 
 /**
- * verification.
+ * Verifies a password against a stored `hashPassword` hex digest and salt.
  */
 export const verifyPassword = async (
   password: string,
   storedHash: string,
   salt: string,
+  options?: ScryptOptions,
 ): Promise<boolean> => {
-  const { hash } = await hashPassword(password, salt);
+  if (!salt) return false;
+  const storedBuffer = decodeHexStrict(storedHash, 64);
+  if (!storedBuffer) return false;
+  const { hash } = await hashPassword(password, salt, options);
   const hashBuffer = Buffer.from(hash, 'hex');
-  const storedBuffer = Buffer.from(storedHash, 'hex');
-  if (hashBuffer.length !== storedBuffer.length) return false;
   return timingSafeEqual(hashBuffer, storedBuffer);
+};
+
+export interface ScryptPHCOptions {
+  /** CPU/memory cost factor (power of 2). Defaults to OWASP-recommended `131072` (2^17). */
+  N?: number;
+  /** Block size parameter. Defaults to `8`. */
+  r?: number;
+  /** Parallelization parameter. Defaults to `1`. */
+  p?: number;
+  /** Key length in bytes. Defaults to `64`. */
+  keyLength?: number;
+}
+
+/**
+ * Hashes a password with OWASP-recommended `scrypt` parameters (`N=131072, r=8, p=1`)
+ * and returns a self-describing PHC string: `$scrypt$ln=<log2N>,r=<r>,p=<p>$<saltHex>$<hashHex>`.
+ */
+export const hashPasswordPHC = async (
+  password: string,
+  options: ScryptPHCOptions = {},
+): Promise<string> => {
+  const N = options.N ?? 131072;
+  const r = options.r ?? 8;
+  const p = options.p ?? 1;
+  const keyLength = options.keyLength ?? 64;
+  const ln = Math.log2(N);
+  if (!Number.isInteger(ln) || ln < 10 || ln > 22) {
+    throw new RangeError('Mitigator: scrypt N must be a power of 2 between 2^10 and 2^22.');
+  }
+  const salt = randomBytes(16).toString('hex');
+  const maxmem = Math.max(256 * 1024 * 1024, 256 * N * r);
+  const derived = await scryptAsync(password, salt, keyLength, { N, r, p, maxmem });
+  return `$scrypt$ln=${ln},r=${r},p=${p}$${salt}$${derived.toString('hex')}`;
+};
+
+/**
+ * Verifies a password against a PHC-formatted `scrypt` hash produced by {@link hashPasswordPHC}.
+ */
+export const verifyPasswordPHC = async (password: string, phcHash: string): Promise<boolean> => {
+  try {
+    const parts = phcHash.split('$');
+    if (parts.length !== 5 || parts[0] !== '' || parts[1] !== 'scrypt') return false;
+    const params = Object.fromEntries(parts[2].split(',').map((kv) => kv.split('=')));
+    const ln = Number.parseInt(params.ln ?? '', 10);
+    const r = Number.parseInt(params.r ?? '', 10);
+    const p = Number.parseInt(params.p ?? '', 10);
+    if (!Number.isInteger(ln) || ln < 10 || ln > 22 || !Number.isInteger(r) || !Number.isInteger(p))
+      return false;
+
+    const salt = parts[3];
+    const storedBuf = decodeHexStrict(parts[4]);
+    if (!salt || !storedBuf || storedBuf.length < 16) return false;
+
+    const N = 2 ** ln;
+    const maxmem = Math.max(256 * 1024 * 1024, 256 * N * r);
+    const derived = await scryptAsync(password, salt, storedBuf.length, { N, r, p, maxmem });
+    return timingSafeEqual(derived, storedBuf);
+  } catch {
+    return false;
+  }
 };
 
 /**
@@ -583,6 +648,36 @@ export const encryptSessionWithKeyring = (
   return `${keyring.currentVersion}:${iv.toString('hex')}:${authTag}:${encrypted}`;
 };
 
+const decryptEnvelopeWithKeyring = <T = unknown>(
+  sessionStr: string,
+  keyring: Keyring,
+  aad?: string | Buffer,
+): { data: T; exp?: number } | null => {
+  try {
+    const parts = sessionStr.split(':');
+    if (parts.length !== 4) return null;
+    const [version, ivHex, authTagHex, encrypted] = parts;
+    const keyBuffer = keyring.getKey(version);
+    const iv = decodeHexStrict(ivHex, 12);
+    const authTag = decodeHexStrict(authTagHex, 16);
+    const ctBuf = decodeHexStrict(encrypted);
+    if (!keyBuffer || !iv || !authTag || !ctBuf) return null;
+
+    const decipher = createDecipheriv('aes-256-gcm', keyBuffer, iv, { authTagLength: 16 });
+    if (aad !== undefined) {
+      decipher.setAAD(Buffer.isBuffer(aad) ? aad : Buffer.from(aad, 'utf8'));
+    }
+    decipher.setAuthTag(authTag);
+    let decrypted = decipher.update(ctBuf, undefined, 'utf8');
+    decrypted += decipher.final('utf8');
+    const envelope = safeJsonParse<{ data: T; exp?: number }>(decrypted);
+    if (envelope.exp !== undefined && Date.now() > envelope.exp) return null;
+    return envelope;
+  } catch {
+    return null;
+  }
+};
+
 /**
  * Decrypts a versioned session payload using the matching key from a `Keyring`.
  */
@@ -591,43 +686,31 @@ export const decryptSessionWithKeyring = <T = unknown>(
   keyring: Keyring,
   aad?: string | Buffer,
 ): T | null => {
-  try {
-    const parts = sessionStr.split(':');
-    if (parts.length !== 4) return null;
-    const [version, ivHex, authTagHex, encrypted] = parts;
-    const keyBuffer = keyring.getKey(version);
-    if (!keyBuffer || !ivHex || !authTagHex || !encrypted) return null;
-
-    const iv = Buffer.from(ivHex, 'hex');
-    const authTag = Buffer.from(authTagHex, 'hex');
-    if (iv.length !== 12 || authTag.length !== 16) return null;
-
-    const decipher = createDecipheriv('aes-256-gcm', keyBuffer, iv, { authTagLength: 16 });
-    if (aad !== undefined) {
-      decipher.setAAD(Buffer.isBuffer(aad) ? aad : Buffer.from(aad, 'utf8'));
-    }
-    decipher.setAuthTag(authTag);
-    let decrypted = decipher.update(encrypted, 'hex', 'utf8');
-    decrypted += decipher.final('utf8');
-    const envelope = JSON.parse(decrypted) as { data: T; exp?: number };
-    if (envelope.exp !== undefined && Date.now() > envelope.exp) return null;
-    return envelope.data;
-  } catch {
-    return null;
-  }
+  const envelope = decryptEnvelopeWithKeyring<T>(sessionStr, keyring, aad);
+  return envelope ? envelope.data : null;
 };
 
 /**
- * Re-encrypts a session payload under the `Keyring`'s current key version.
+ * Re-encrypts a session payload under the `Keyring`'s current key version,
+ * preserving the original `exp` expiration timestamp unless `options.ttlMs` is provided.
  */
 export const rotateSession = (
   sessionStr: string,
   keyring: Keyring,
   options: KeyringEncryptOptions = {},
 ): string | null => {
-  const data = decryptSessionWithKeyring(sessionStr, keyring, options.aad);
-  if (data === null) return null;
-  return encryptSessionWithKeyring(data, keyring, options);
+  const envelope = decryptEnvelopeWithKeyring(sessionStr, keyring, options.aad);
+  if (!envelope) return null;
+  const remainingTtlMs =
+    options.ttlMs !== undefined
+      ? options.ttlMs
+      : envelope.exp !== undefined
+        ? Math.max(0, envelope.exp - Date.now())
+        : undefined;
+  return encryptSessionWithKeyring(envelope.data, keyring, {
+    aad: options.aad,
+    ttlMs: remainingTtlMs,
+  });
 };
 
 /**
