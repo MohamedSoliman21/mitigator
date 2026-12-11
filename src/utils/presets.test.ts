@@ -207,6 +207,9 @@ describe('Presets Module', () => {
       };
 
       const plugin = fastifyPlugin({ rateLimit: true, rateLimitMax: 1 });
+      expect((plugin as unknown as Record<symbol, unknown>)[Symbol.for('skip-override')]).toBe(
+        true,
+      );
       await plugin(mockFastify);
 
       expect(mockFastify.addHook).toHaveBeenCalledWith('onRequest', expect.any(Function));
@@ -305,6 +308,9 @@ describe('Presets Module', () => {
 
       await middleware.use(mockReq, mockRes, next);
       expect(mockRes.status).toHaveBeenCalledWith(400);
+
+      // Clear mock before verifying body-getter error also returns 400 (not 429!)
+      vi.mocked(mockRes.status).mockClear();
 
       // Trigger error in body access
       const mockErrReq: ExpressRequestLike = {

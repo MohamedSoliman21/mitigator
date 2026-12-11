@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, extname } from 'node:path';
+import { readFileSync, readdirSync, lstatSync } from 'node:fs';
+import { join, extname, basename } from 'node:path';
 import { scanForSecrets } from '../validate/index.js';
 
 interface AuditResult {
@@ -13,6 +13,55 @@ interface AuditResult {
   }[];
 }
 
+const isEnvFile = (fileName: string): boolean => {
+  return fileName === '.env' || fileName.startsWith('.env.') || extname(fileName) === '.env';
+};
+
+/**
+ * Strips JS/TS line and block comments while preserving string & template literals
+ * (so URLs like `"https://example.com"` are never truncated).
+ */
+const stripJsComments = (source: string): string => {
+  let out = '';
+  let i = 0;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < len) {
+        const c = source[i];
+        out += c;
+        if (c === '\\' && i + 1 < len) {
+          out += source[i + 1];
+          i += 2;
+          continue;
+        }
+        i++;
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < len && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i + 1 < len && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+};
+
 const findFiles = (dir: string, fileList: string[] = []): string[] => {
   try {
     const files = readdirSync(dir);
@@ -20,12 +69,16 @@ const findFiles = (dir: string, fileList: string[] = []): string[] => {
       if (file === 'node_modules' || file === '.git' || file === 'dist' || file === 'coverage')
         continue;
       const filePath = join(dir, file);
-      const stat = statSync(filePath);
+      const stat = lstatSync(filePath);
+      if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
         findFiles(filePath, fileList);
       } else {
         const ext = extname(file);
-        if (['.js', '.ts', '.json', '.env', '.yml', '.yaml'].includes(ext)) {
+        if (
+          ['.js', '.ts', '.mjs', '.cjs', '.jsx', '.tsx', '.json', '.yml', '.yaml'].includes(ext) ||
+          isEnvFile(basename(file))
+        ) {
           fileList.push(filePath);
         }
       }
@@ -40,24 +93,22 @@ const auditFile = (filePath: string): AuditResult => {
     const content = readFileSync(filePath, 'utf8');
     const ext = extname(filePath);
 
-    // 1. Plaintext Secret Scanning
-    if (ext !== '.json') {
-      const lines = content.split(/\r?\n/);
-      lines.forEach((line, idx) => {
-        if (scanForSecrets(line)) {
-          result.vulnerabilities.push({
-            type: 'Hardcoded Secret',
-            severity: 'HIGH',
-            message: `Potential plaintext API key or credential leak detected.`,
-            line: idx + 1,
-          });
-        }
-      });
-    }
+    // 1. Plaintext Secret Scanning (including .env, .env.*, .json, .yml, .js, .ts)
+    const lines = content.split(/\r?\n/);
+    lines.forEach((line, idx) => {
+      if (scanForSecrets(line)) {
+        result.vulnerabilities.push({
+          type: 'Hardcoded Secret',
+          severity: 'HIGH',
+          message: `Potential plaintext API key or credential leak detected.`,
+          line: idx + 1,
+        });
+      }
+    });
 
     // 2. Dangerous File Sync / Path Traversal
-    if (ext === '.js' || ext === '.ts') {
-      const strippedContent = content.replaceAll(/\/\*[\s\S]*?\*\/|\/\/.*/g, '');
+    if (['.js', '.ts', '.mjs', '.cjs', '.jsx', '.tsx'].includes(ext)) {
+      const strippedContent = stripJsComments(content);
       const traversalRegex =
         /fs\.(readFileSync|writeFileSync|readFile|writeFile)\(.*req\.(query|body|params)\./;
       if (traversalRegex.test(strippedContent)) {
@@ -130,6 +181,7 @@ export const main = () => {
     console.log(JSON.stringify(results, null, 2));
     const hasHigh = results.some((r) => r.vulnerabilities.some((v) => v.severity === 'HIGH'));
     process.exit(hasHigh ? 1 : 0);
+    return;
   }
 
   if (format === 'sarif') {
@@ -152,7 +204,7 @@ export const main = () => {
               locations: [
                 {
                   physicalLocation: {
-                    artifactLocation: { uri: r.filePath },
+                    artifactLocation: { uri: r.filePath.replaceAll('\\', '/') },
                     region: v.line ? { startLine: v.line } : undefined,
                   },
                 },
@@ -165,6 +217,7 @@ export const main = () => {
     console.log(JSON.stringify(sarif, null, 2));
     const hasHigh = results.some((r) => r.vulnerabilities.some((v) => v.severity === 'HIGH'));
     process.exit(hasHigh ? 1 : 0);
+    return;
   }
 
   console.log(
@@ -177,6 +230,7 @@ export const main = () => {
   if (results.length === 0) {
     console.log('✅ No security vulnerabilities or drifts found. Keep up the high standard!');
     process.exit(0);
+    return;
   }
 
   results.forEach((res) => {

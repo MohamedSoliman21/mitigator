@@ -74,7 +74,42 @@ const NOOP_PROVIDER: Required<MitigatorTelemetryProvider> = {
   onWorkerSpawned: () => {},
 };
 
-let _provider: MitigatorTelemetryProvider = NOOP_PROVIDER;
+/** Global symbol key so CJS subpath bundles share a single telemetry provider instance. */
+const TELEMETRY_SYMBOL = Symbol.for('mitigator.telemetry.provider.v1');
+
+const getGlobalStore = (): Record<symbol, MitigatorTelemetryProvider | undefined> =>
+  globalThis as unknown as Record<symbol, MitigatorTelemetryProvider | undefined>;
+
+const wrapProviderSafely = (provider: MitigatorTelemetryProvider): MitigatorTelemetryProvider => ({
+  onRateLimitBlocked(id, severity) {
+    try {
+      provider.onRateLimitBlocked?.(id, severity);
+    } catch {
+      // Telemetry failures must never disrupt security enforcement
+    }
+  },
+  onSecurityEvent(id, weight) {
+    try {
+      provider.onSecurityEvent?.(id, weight);
+    } catch {
+      // Telemetry failures must never disrupt security enforcement
+    }
+  },
+  onKillSwitchTriggered(id) {
+    try {
+      provider.onKillSwitchTriggered?.(id);
+    } catch {
+      // Telemetry failures must never disrupt security enforcement
+    }
+  },
+  onWorkerSpawned(functionName) {
+    try {
+      provider.onWorkerSpawned?.(functionName);
+    } catch {
+      // Telemetry failures must never disrupt security enforcement
+    }
+  },
+});
 
 /**
  * Registers a telemetry provider that Mitigator will call at key security events.
@@ -85,14 +120,14 @@ let _provider: MitigatorTelemetryProvider = NOOP_PROVIDER;
  * @param provider An object implementing any subset of `MitigatorTelemetryProvider`.
  */
 export const setTelemetryProvider = (provider: MitigatorTelemetryProvider): void => {
-  _provider = provider;
+  getGlobalStore()[TELEMETRY_SYMBOL] = wrapProviderSafely(provider);
 };
 
 /**
  * Resets the telemetry provider to the built-in no-op (useful in tests).
  */
 export const resetTelemetryProvider = (): void => {
-  _provider = NOOP_PROVIDER;
+  getGlobalStore()[TELEMETRY_SYMBOL] = NOOP_PROVIDER;
 };
 
 /**
@@ -101,4 +136,5 @@ export const resetTelemetryProvider = (): void => {
  *
  * @internal
  */
-export const getTelemetryProvider = (): MitigatorTelemetryProvider => _provider;
+export const getTelemetryProvider = (): MitigatorTelemetryProvider =>
+  getGlobalStore()[TELEMETRY_SYMBOL] ?? NOOP_PROVIDER;

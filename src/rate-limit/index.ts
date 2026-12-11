@@ -81,7 +81,7 @@ export class MemoryStore implements RateLimitStore {
 export interface RedisMultiChain {
   incrby(key: string, amount: number): RedisMultiChain;
   pttl(key: string): RedisMultiChain;
-  exec(): Promise<Array<[error: Error | null, result: unknown]>>;
+  exec(): Promise<Array<[error: Error | null, result: unknown]> | Array<unknown>>;
 }
 
 export interface RedisClientLike {
@@ -90,7 +90,26 @@ export interface RedisClientLike {
   del(key: string): Promise<number>;
   set(key: string, value: number | string, mode: 'PX', ttlMs: number): Promise<string | null>;
   pexpire(key: string, ttlMs: number): Promise<number>;
+  /** Optional Lua script evaluator for atomic increment+expire (single round-trip). */
+  eval?(script: string, numKeys: number, ...args: Array<string | number>): Promise<unknown>;
 }
+
+const ATOMIC_INCR_EXPIRE_LUA = `
+local current = redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))
+if current == tonumber(ARGV[1]) or redis.call('PTTL', KEYS[1]) == -1 then
+  redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))
+end
+return current
+`;
+
+const unwrapRedisResult = (entry: unknown): unknown => {
+  if (Array.isArray(entry)) {
+    const [err, val] = entry;
+    if (err) throw err instanceof Error ? err : new Error(String(err));
+    return val;
+  }
+  return entry;
+};
 
 /**
  * Redis Store implementation for the rate limiter.
@@ -105,15 +124,34 @@ export class RedisStore implements RateLimitStore {
 
   async increment(key: string, amount: number = 1): Promise<number> {
     const prefixedKey = this.prefix + key;
+
+    // Prefer atomic Lua script when the client supports `eval` (eliminates crash-between-commands TTL leak)
+    if (typeof this.redisClient.eval === 'function') {
+      const raw = await this.redisClient.eval(
+        ATOMIC_INCR_EXPIRE_LUA,
+        1,
+        prefixedKey,
+        amount,
+        this.windowMs,
+      );
+      const count = Number.parseInt(String(raw), 10);
+      if (!Number.isFinite(count)) {
+        throw new Error('Mitigator: RedisStore received non-numeric count from eval.');
+      }
+      return count;
+    }
+
     const multi = this.redisClient.multi();
     multi.incrby(prefixedKey, amount);
     multi.pttl(prefixedKey);
     const results = await multi.exec();
 
-    // Exact structure of results depends on the redis client (ioredis vs redis v4).
-    // Assuming standard ioredis format: [[null, value], [null, ttl]]
-    const count = Number.parseInt(results[0][1] as string, 10);
-    const ttl = Number.parseInt(results[1][1] as string, 10);
+    // Supports both ioredis tuple format (`[[null, val], [null, ttl]]`) and node-redis v4 flat format (`[val, ttl]`)
+    const count = Number.parseInt(String(unwrapRedisResult(results[0])), 10);
+    const ttl = Number.parseInt(String(unwrapRedisResult(results[1])), 10);
+    if (!Number.isFinite(count)) {
+      throw new Error('Mitigator: RedisStore received non-numeric count from multi.exec().');
+    }
 
     if (ttl === -1) {
       await this.redisClient.pexpire(prefixedKey, this.windowMs);

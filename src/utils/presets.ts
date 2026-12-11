@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { SecureError, redact } from './index.js';
 import * as headers from '../headers/index.js';
 import * as sanitize from '../sanitize/index.js';
@@ -139,28 +139,53 @@ export const expressErrorHandler = (
   res.status(secureErr.code === 'BAD_INPUT' ? 400 : 500).json(secureErr.toJSON());
 };
 
+const sanitizeLogMessage = (msg: string): string => {
+  // Strip CR, LF, and ASCII control characters to prevent log injection (CWE-117)
+  // eslint-disable-next-line no-control-regex
+  return msg.replaceAll(/[\x00-\x1f\x7f]/g, ' ');
+};
+
 /**
- * Secure Logger with Cryptographic Hash-Chain (Tamper-Proof Logs).
- * Every entry is linked to the previous one via a SHA-256 hash, making it
- * mathematically detectable if an attacker deletes or modifies log entries.
+ * Secure Logger with Cryptographic Hash-Chain (Tamper-Evident Logs).
+ * Every entry is linked to the previous one via SHA-256 (or keyed HMAC-SHA-256 when
+ * `secret` is provided) computed over the *redacted* canonical payload so external
+ * verifiers can independently validate log integrity.
  */
 export class SecureLoggerChain {
-  private lastHash: string = '';
+  private readonly genesisHash: string;
+  private lastHash: string;
+  private readonly secret?: string | Buffer;
 
-  constructor(private readonly baseLogger: BaseLoggerLike) {
-    // Initialize with a unique "seed" hash
-    this.lastHash = createHash('sha256').update(Date.now().toString()).digest('hex');
+  constructor(
+    private readonly baseLogger: BaseLoggerLike,
+    options: { secret?: string | Buffer } = {},
+  ) {
+    this.secret = options.secret;
+    this.genesisHash = createHash('sha256').update(randomBytes(32)).digest('hex');
+    this.lastHash = this.genesisHash;
   }
 
-  private chain(msg: string, data: unknown): string {
-    const payload = JSON.stringify({ msg, data, prev: this.lastHash });
-    this.lastHash = createHash('sha256').update(payload).digest('hex');
+  getGenesisHash(): string {
+    return this.genesisHash;
+  }
+
+  getLastHash(): string {
+    return this.lastHash;
+  }
+
+  private chain(msg: string, redactedData: unknown): string {
+    const payload = JSON.stringify({ msg, data: redactedData, prev: this.lastHash });
+    this.lastHash = this.secret
+      ? createHmac('sha256', this.secret).update(payload).digest('hex')
+      : createHash('sha256').update(payload).digest('hex');
     return this.lastHash;
   }
 
   info(msg: string, data?: unknown) {
-    const hash = this.chain(msg, data);
-    this.baseLogger.info(`[CHAIN:${hash}] ${msg}`, redact(data));
+    const cleanMsg = sanitizeLogMessage(msg);
+    const safeData = redact(data);
+    const hash = this.chain(cleanMsg, safeData);
+    this.baseLogger.info(`[CHAIN:${hash}] ${cleanMsg}`, safeData);
   }
 
   warn(msg: string, data?: unknown) {
@@ -168,14 +193,18 @@ export class SecureLoggerChain {
       this.baseLogger.warn('CRITICAL: Secret leakage blocked!');
       return;
     }
-    const hash = this.chain(msg, data);
-    this.baseLogger.warn(`[CHAIN:${hash}] ${msg}`, redact(data));
+    const cleanMsg = sanitizeLogMessage(msg);
+    const safeData = redact(data);
+    const hash = this.chain(cleanMsg, safeData);
+    this.baseLogger.warn(`[CHAIN:${hash}] ${cleanMsg}`, safeData);
   }
 
   error(msg: string, err?: unknown) {
+    const cleanMsg = sanitizeLogMessage(msg);
     const secureErr = toSecureError(err);
-    const hash = this.chain(msg, secureErr.toJSON());
-    this.baseLogger.error(`[CHAIN:${hash}] ${msg}`, redact(secureErr.toJSON()));
+    const safeData = redact(secureErr.toJSON());
+    const hash = this.chain(cleanMsg, safeData);
+    this.baseLogger.error(`[CHAIN:${hash}] ${cleanMsg}`, safeData);
   }
 }
 
@@ -199,7 +228,7 @@ export const fastifyPlugin = (
       )
     : null;
 
-  return (fastify: FastifyInstanceLike): Promise<void> => {
+  const plugin = (fastify: FastifyInstanceLike): Promise<void> => {
     fastify.addHook('onRequest', async (req: FastifyRequestLike, reply: FastifyReplyLike) => {
       Object.entries(headers.standardHeaders).forEach(([key, value]) => {
         reply.header(key, value);
@@ -239,6 +268,10 @@ export const fastifyPlugin = (
 
     return Promise.resolve();
   };
+
+  // Standard fastify-plugin protocol: break Fastify encapsulation so hooks apply to parent routes
+  Object.defineProperty(plugin, Symbol.for('skip-override'), { value: true });
+  return plugin;
 };
 
 /**
@@ -257,6 +290,8 @@ export class NestJsMitigatorMiddleware {
         options.rateLimitWindowMs || 60000,
         new MemoryStore(options.rateLimitWindowMs || 60000),
       );
+    } else {
+      this.limiter = null;
     }
   }
 
@@ -317,6 +352,11 @@ const resolveFetchClientIp = (request: Request, options: FetchMiddlewareOptions)
   if (options.getClientIp) {
     return options.getClientIp(request) || 'unknown';
   }
+  const hops = options.trustedProxyHops ?? 0;
+  // Fail-closed: do NOT trust client-spoofable proxy headers unless trustedProxyHops > 0
+  if (hops <= 0) {
+    return 'unknown';
+  }
   const xff = request.headers.get('x-forwarded-for');
   if (xff) {
     const parts = xff
@@ -324,8 +364,7 @@ const resolveFetchClientIp = (request: Request, options: FetchMiddlewareOptions)
       .map((s) => s.trim())
       .filter(Boolean);
     if (parts.length > 0) {
-      const hops = options.trustedProxyHops ?? 1;
-      const idx = Math.max(0, parts.length - Math.max(1, hops));
+      const idx = Math.max(0, parts.length - hops);
       return parts[idx];
     }
   }

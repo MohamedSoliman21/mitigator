@@ -28,10 +28,11 @@ vi.mock('node:fs', () => {
       }
       return [];
     }),
-    statSync: vi.fn((path: string) => {
+    lstatSync: vi.fn((path: string) => {
       const isDir = path.endsWith('sub-dir');
       return {
         isDirectory: () => isDir,
+        isSymbolicLink: () => false,
       };
     }),
     readFileSync: vi.fn((path: string) => {
