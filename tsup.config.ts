@@ -6,6 +6,7 @@ export default defineConfig({
     'src/bin/mitigator-audit.ts',
     'src/auth/index.ts',
     'src/crypto/index.ts',
+    'src/edge/index.ts',
     'src/fs/index.ts',
     'src/headers/index.ts',
     'src/http/index.ts',

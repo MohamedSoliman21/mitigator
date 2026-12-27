@@ -4,9 +4,10 @@
 
 Security updates are applied to the **latest minor release** of each major version.
 
-| Version | Supported         |
-| ------- | ----------------- |
-| 1.x.x   | ✅ Active support |
+| Version | Supported              |
+| ------- | ---------------------- |
+| 2.x.x   | ✅ Active support      |
+| 1.x.x   | ⚠️ Security fixes only |
 
 ---
 
