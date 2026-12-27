@@ -14,13 +14,25 @@ export class MemoryStore implements RateLimitStore {
   private readonly hits = new Map<string, { count: number; expires: number }>();
   private readonly gcInterval: NodeJS.Timeout;
 
-  constructor(private readonly windowMs: number) {
+  constructor(
+    private readonly windowMs: number,
+    private readonly maxKeys: number = 100_000,
+  ) {
     // Run Garbage Collection every minute
     this.gcInterval = setInterval(() => this.gc(), 60000);
     // Ensure the timer doesn't keep the Node.js event loop alive
     /* v8 ignore next 3 */
     if (this.gcInterval.unref) {
       this.gcInterval.unref();
+    }
+  }
+
+  private evictIfFull(key: string) {
+    if (!this.hits.has(key) && this.hits.size >= this.maxKeys) {
+      const oldestKey = this.hits.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.hits.delete(oldestKey);
+      }
     }
   }
 
@@ -38,6 +50,7 @@ export class MemoryStore implements RateLimitStore {
     const hit = this.hits.get(key);
 
     if (!hit || now > hit.expires) {
+      this.evictIfFull(key);
       this.hits.set(key, { count: amount, expires: now + this.windowMs });
       return amount;
     }
@@ -57,6 +70,7 @@ export class MemoryStore implements RateLimitStore {
   }
 
   async setTTL(key: string, value: number, ttlMs: number): Promise<void> {
+    this.evictIfFull(key);
     this.hits.set(key, { count: value, expires: Date.now() + ttlMs });
   }
 
@@ -136,7 +150,7 @@ export class RedisStore implements RateLimitStore {
       );
       const count = Number.parseInt(String(raw), 10);
       if (!Number.isFinite(count)) {
-        throw new Error('Mitigator: RedisStore received non-numeric count from eval.');
+        throw new TypeError('Mitigator: RedisStore received non-numeric count from eval.');
       }
       return count;
     }
@@ -150,7 +164,7 @@ export class RedisStore implements RateLimitStore {
     const count = Number.parseInt(String(unwrapRedisResult(results[0])), 10);
     const ttl = Number.parseInt(String(unwrapRedisResult(results[1])), 10);
     if (!Number.isFinite(count)) {
-      throw new Error('Mitigator: RedisStore received non-numeric count from multi.exec().');
+      throw new TypeError('Mitigator: RedisStore received non-numeric count from multi.exec().');
     }
 
     if (ttl === -1) {
@@ -183,18 +197,26 @@ export class TokenBucket {
   constructor(
     private readonly capacity: number,
     private readonly refillRatePerSecond: number,
+    private readonly maxKeys: number = 100_000,
   ) {}
 
   async consume(id: string, tokens: number = 1): Promise<boolean> {
+    if (!Number.isFinite(tokens) || tokens <= 0) {
+      throw new RangeError('Mitigator: TokenBucket tokens must be a positive number.');
+    }
     const now = Date.now();
     let bucket = this.buckets.get(id);
 
     if (bucket) {
-      const delta = (now - bucket.lastRefill) / 1000;
+      const delta = Math.max(0, (now - bucket.lastRefill) / 1000);
       const refill = delta * this.refillRatePerSecond;
       bucket.tokens = Math.min(this.capacity, bucket.tokens + refill);
       bucket.lastRefill = now;
     } else {
+      if (this.buckets.size >= this.maxKeys) {
+        const oldestKey = this.buckets.keys().next().value;
+        if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+      }
       bucket = { tokens: this.capacity, lastRefill: now };
       this.buckets.set(id, bucket);
     }
@@ -252,9 +274,19 @@ export class AdaptiveRateLimiter {
   async triggerGlobalKillSwitch(id: string): Promise<void> {
     getTelemetryProvider().onKillSwitchTriggered?.(id);
     const ONE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+    await this.securityStore.setTTL(`${id}:killed`, 1, ONE_YEAR_MS);
     await this.securityStore.setTTL(`${id}:score`, 99999, ONE_YEAR_MS);
     await this.store.setTTL(id, 99999, ONE_YEAR_MS);
-    console.warn(`Mitigator: Global Kill-Switch triggered for actor: ${id}`);
+    // eslint-disable-next-line no-control-regex
+    const safeId = id.replaceAll(/[\x00-\x1f\x7f]/g, ' ');
+    console.warn(`Mitigator: Global Kill-Switch triggered for actor: ${safeId}`);
+  }
+
+  /** Cleans up any internal MemoryStore timers. */
+  destroy(): void {
+    if (this.store instanceof MemoryStore) this.store.destroy();
+    if (this.securityStore instanceof MemoryStore) this.securityStore.destroy();
+    if (this.burstStore instanceof MemoryStore) this.burstStore.destroy();
   }
 
   registerIPChecker(checker: (ip: string) => Promise<boolean>): void {
@@ -269,6 +301,11 @@ export class AdaptiveRateLimiter {
   async isLimited(id: string): Promise<boolean> {
     for (const checker of this.ipCheckers) {
       if (await checker(id)) return true;
+    }
+
+    if (await this.securityStore.get(`${id}:killed`)) {
+      getTelemetryProvider().onRateLimitBlocked?.(id, 'penalty');
+      return true;
     }
 
     const score = (await this.securityStore.get(`${id}:score`)) || 0;
@@ -299,7 +336,7 @@ export class AdaptiveRateLimiter {
 }
 
 /**
- * Basic Sliding Window RateLimiter for backward compatibility.
+ * Basic Fixed Window RateLimiter for backward compatibility.
  */
 export class RateLimiter {
   private readonly store: RateLimitStore;
@@ -315,5 +352,9 @@ export class RateLimiter {
   async isLimited(id: string): Promise<boolean> {
     const count = await this.store.increment(id);
     return count > this.limit;
+  }
+
+  destroy(): void {
+    if (this.store instanceof MemoryStore) this.store.destroy();
   }
 }

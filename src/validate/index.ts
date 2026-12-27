@@ -59,6 +59,7 @@ export const checkPwnedPassword = (password: string): Promise<CheckPwnedResult> 
     const options: https.RequestOptions = {
       headers: {
         'User-Agent': 'Mitigator-Security-Library',
+        'Add-Padding': 'true',
       },
       timeout: 5000,
     };
@@ -76,8 +77,8 @@ export const checkPwnedPassword = (password: string): Promise<CheckPwnedResult> 
           const lines = data.split('\n');
           for (const line of lines) {
             const [hashSuffix, count] = line.split(':');
-            if (hashSuffix === suffix) {
-              return resolve({ count: Number.parseInt(count.trim(), 10), apiAvailable: true });
+            if (hashSuffix === suffix && count !== undefined) {
+              return resolve({ count: Number.parseInt(count.trim(), 10) || 0, apiAvailable: true });
             }
           }
           resolve({ count: 0, apiAvailable: true });
@@ -158,6 +159,8 @@ export type Schema = {
  */
 export const isType = (val: unknown, type: Schema[keyof Schema]): boolean => {
   if (type === 'array') return Array.isArray(val);
+  if (type === 'object') return typeof val === 'object' && val !== null && !Array.isArray(val);
+  if (type === 'number') return typeof val === 'number' && Number.isFinite(val);
   return typeof val === type && val !== null;
 };
 
@@ -172,6 +175,7 @@ export const enforceSchema = <T extends Record<string, unknown>>(
   const dataRecord = data as Record<string, unknown>;
   const result: Record<string, unknown> = {};
   for (const key of Object.keys(schema)) {
+    if (!Object.hasOwn(dataRecord, key)) return null;
     const expectedType = schema[key];
     const value = dataRecord[key];
     if (value === undefined || !isType(value, expectedType)) return null;
@@ -240,9 +244,24 @@ export const hasPromptInjectionPattern = (input: string): boolean => {
   return patterns.some((p) => p.test(input));
 };
 
+const passesLuhn = (digits: string): boolean => {
+  let sum = 0;
+  let alt = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = (digits.codePointAt(i) || 0) - 48;
+    if (alt) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+    alt = !alt;
+  }
+  return sum % 10 === 0;
+};
+
 /**
- * Masks common PII and credential patterns (emails, credit cards, JWTs, bearer tokens)
- * inside free-form strings and logs.
+ * Masks common PII and credential patterns (emails, Luhn-valid credit cards, JWTs,
+ * RFC 6750 bearer tokens) inside free-form strings and logs.
  */
 export const maskPII = (input: string): string => {
   return input
@@ -250,7 +269,12 @@ export const maskPII = (input: string): string => {
       /\b([a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]*@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/g,
       '$1***@$2',
     )
-    .replaceAll(/\b(?:\d[ -]*?){13,16}\b/g, '[REDACTED_CARD]')
+    .replaceAll(/\b(?:\d[ -]*?){13,19}\b/g, (match) => {
+      const digits = match.replaceAll(/\D/g, '');
+      return digits.length >= 13 && digits.length <= 19 && passesLuhn(digits)
+        ? '[REDACTED_CARD]'
+        : match;
+    })
     .replaceAll(/\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/g, '[REDACTED_JWT]')
-    .replaceAll(/Bearer\s+[\w.-]+/gi, 'Bearer [REDACTED_TOKEN]');
+    .replaceAll(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED_TOKEN]');
 };

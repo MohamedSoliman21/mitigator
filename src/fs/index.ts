@@ -1,4 +1,4 @@
-import { resolve, relative, isAbsolute } from 'node:path';
+import { resolve, relative, isAbsolute, sep } from 'node:path';
 
 export interface MagicSignature {
   bytes: number[];
@@ -62,7 +62,7 @@ export const resolveSafePath = (rootDir: string, userInputPath: string): string 
 
   const relativePath = relative(absoluteRoot, resolvedPath);
 
-  if (relativePath.startsWith('..') || isAbsolute(relativePath)) {
+  if (relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) {
     throw new Error('Security Error: Path traversal attempt detected.');
   }
 
@@ -87,7 +87,7 @@ export const resolveSafeRealPath = async (
   ]);
 
   const relativeReal = relative(realRoot, realTarget);
-  if (relativeReal.startsWith('..') || isAbsolute(relativeReal)) {
+  if (relativeReal === '..' || relativeReal.startsWith(`..${sep}`) || isAbsolute(relativeReal)) {
     throw new Error('Security Error: Symlink path traversal attempt detected.');
   }
 

@@ -9,24 +9,34 @@ export type HeaderValue = string | string[] | undefined;
 
 /**
  * Checks if a request is over HTTPS.
+ * Set `options.trustProxy = false` to ignore spoofable `X-Forwarded-Proto` headers
+ * (will default to `false` in v3.0.0).
  */
-export const isSecure = (url?: string, headers: Record<string, HeaderValue> = {}): boolean => {
-  if (url?.startsWith('https://')) return true;
-  const proto = headers['x-forwarded-proto'];
-  if (typeof proto === 'string' && proto.toLowerCase() === 'https') return true;
+export const isSecure = (
+  url?: string,
+  headers: Record<string, HeaderValue> = {},
+  options: { trustProxy?: boolean } = {},
+): boolean => {
+  if (url?.toLowerCase().startsWith('https://')) return true;
+  if (options.trustProxy === false) return false;
+  const protoKey = Object.keys(headers).find((k) => k.toLowerCase() === 'x-forwarded-proto');
+  const proto = protoKey ? headers[protoKey] : undefined;
+  if (typeof proto === 'string' && proto.split(',')[0]?.trim().toLowerCase() === 'https') {
+    return true;
+  }
   return false;
 };
 
 /**
- * Normalizes a URL.
+ * Normalizes a URL, collapsing repeated slashes (`///` -> `/`) in the pathname.
  */
 export const normalizeUrl = (url: string): string => {
   try {
     const parsed = new URL(url);
-    parsed.pathname = parsed.pathname.replaceAll('//', '/');
+    parsed.pathname = parsed.pathname.replaceAll(/\/{2,}/g, '/');
     return parsed.toString();
   } catch {
-    return url.replaceAll('//', '/');
+    return url.replaceAll(/\/{2,}/g, '/');
   }
 };
 
@@ -78,13 +88,15 @@ export const generateHeaderFingerprint = (req: HttpRequestLike): string => {
 };
 
 /**
- * Analyzes traffic for DoS patterns.
+ * Analyzes traffic for HTTP request smuggling / DoS patterns.
  */
 export const analyzeDoSThreat = (req: HttpRequestLike): boolean => {
   const headers = req.headers || {};
-  if (headers['transfer-encoding'] && headers['content-length']) return true;
-  if (headers['connection'] === 'keep-alive' && !headers['content-length'] && req.method === 'POST')
-    return true;
+  const te = headers['transfer-encoding'];
+  const cl = headers['content-length'];
+  if (te && cl) return true;
+  if (Array.isArray(cl) && cl.length > 1) return true;
+  if (headers['connection'] === 'keep-alive' && !cl && !te && req.method === 'POST') return true;
   return false;
 };
 

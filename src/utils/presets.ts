@@ -5,10 +5,11 @@ import * as sanitize from '../sanitize/index.js';
 import * as safeJson from '../safe-json/index.js';
 import * as validate from '../validate/index.js';
 
-import { RateLimiter, MemoryStore } from '../rate-limit/index.js';
+import { RateLimiter, MemoryStore, type RateLimitStore } from '../rate-limit/index.js';
 
 export interface ExpressRequestLike {
   ip?: string;
+  socket?: { remoteAddress?: string };
   connection?: { remoteAddress?: string };
   body?: unknown;
   mitigator?: {
@@ -18,6 +19,7 @@ export interface ExpressRequestLike {
 }
 
 export interface ExpressResponseLike {
+  headersSent?: boolean;
   setHeader(name: string, value: string): void;
   status(code: number): {
     json(body: unknown): void;
@@ -61,48 +63,78 @@ export interface FastifyInstanceLike {
   ): void;
 }
 
+export interface ServerMiddlewareOptions {
+  rateLimit?: boolean;
+  rateLimitWindowMs?: number;
+  rateLimitMax?: number;
+  /** Optional custom `RateLimitStore` (e.g. `RedisStore`) for distributed deployments. */
+  store?: RateLimitStore;
+  /** Optional header overrides (set a value to `null` to omit a default header such as `COEP`). */
+  headers?: Record<string, string | null>;
+}
+
+const resolveHeaders = (overrides?: Record<string, string | null>): Record<string, string> => {
+  const out: Record<string, string> = { ...headers.standardHeaders };
+  if (overrides) {
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v === null) delete out[k];
+      else out[k] = v;
+    }
+  }
+  return out;
+};
+
 /**
- * A lightweight Express middleware preset.
+ * A lightweight Express middleware preset (safe for both Express 4 and Express 5).
  */
-export const expressMiddleware = (
-  options: { rateLimit?: boolean; rateLimitWindowMs?: number; rateLimitMax?: number } = {},
-) => {
+export const expressMiddleware = (options: ServerMiddlewareOptions = {}) => {
+  const effectiveHeaders = resolveHeaders(options.headers);
   const limiter = options.rateLimit
     ? new RateLimiter(
         options.rateLimitMax || 100,
         options.rateLimitWindowMs || 60000,
-        new MemoryStore(options.rateLimitWindowMs || 60000),
+        options.store || new MemoryStore(options.rateLimitWindowMs || 60000),
       )
     : null;
 
-  return async (req: ExpressRequestLike, res: ExpressResponseLike, next: ExpressNextFunction) => {
-    Object.entries(headers.standardHeaders).forEach(([key, value]) => {
-      res.setHeader(key, value);
-    });
+  return (req: ExpressRequestLike, res: ExpressResponseLike, next: ExpressNextFunction) => {
+    const run = async () => {
+      Object.entries(effectiveHeaders).forEach(([key, value]) => {
+        res.setHeader(key, value);
+      });
 
-    if (limiter) {
-      const ip = req.ip || req.connection?.remoteAddress || 'unknown';
-      if (await limiter.isLimited(ip)) {
-        return res.status(429).json({ error: 'Too Many Requests' });
-      }
-    }
-
-    try {
-      if (req.body && typeof req.body === 'object') {
-        if (validate.scanForSecrets(req.body)) {
-          return next(
-            new SecureError('Security Violation: Potential secret leakage detected.', 'BAD_INPUT'),
-          );
+      if (limiter) {
+        const ip =
+          req.ip || req.socket?.remoteAddress || req.connection?.remoteAddress || 'unknown';
+        if (await limiter.isLimited(ip)) {
+          res.status(429).json({ error: 'Too Many Requests' });
+          return;
         }
       }
-    } catch {
-      return next(new SecureError('Security Violation: Suspicious input detected.', 'BAD_INPUT'));
-    }
-    req.mitigator = {
-      sanitize: (html: string) => sanitize.sanitizeHtml(html),
-      safeJson: (text: string) => safeJson.parse(text),
+
+      try {
+        if (req.body && typeof req.body === 'object') {
+          if (validate.scanForSecrets(req.body)) {
+            next(
+              new SecureError(
+                'Security Violation: Potential secret leakage detected.',
+                'BAD_INPUT',
+              ),
+            );
+            return;
+          }
+        }
+      } catch {
+        next(new SecureError('Security Violation: Suspicious input detected.', 'BAD_INPUT'));
+        return;
+      }
+      req.mitigator = {
+        sanitize: (html: string) => sanitize.sanitizeHtml(html),
+        safeJson: (text: string) => safeJson.parse(text),
+      };
+      next();
     };
-    next();
+    return run().catch(next);
   };
 };
 
@@ -133,8 +165,11 @@ export const expressErrorHandler = (
   err: unknown,
   _req: ExpressRequestLike,
   res: ExpressResponseLike,
-  _next: ExpressNextFunction,
+  next: ExpressNextFunction,
 ) => {
+  if (res.headersSent) {
+    return next(err);
+  }
   const secureErr = toSecureError(err);
   res.status(secureErr.code === 'BAD_INPUT' ? 400 : 500).json(secureErr.toJSON());
 };
@@ -275,8 +310,60 @@ export const fastifyPlugin = (
 };
 
 /**
+ * DI-friendly NestJS Middleware factory (preferred over static `NestJsMitigatorMiddleware.configure`).
+ */
+export const createMitigatorMiddleware = (options: ServerMiddlewareOptions = {}) => {
+  const effectiveHeaders = resolveHeaders(options.headers);
+  const limiter = options.rateLimit
+    ? new RateLimiter(
+        options.rateLimitMax || 100,
+        options.rateLimitWindowMs || 60000,
+        options.store || new MemoryStore(options.rateLimitWindowMs || 60000),
+      )
+    : null;
+
+  return class ConfiguredMitigatorMiddleware {
+    async use(req: ExpressRequestLike, res: ExpressResponseLike, next: () => void) {
+      Object.entries(effectiveHeaders).forEach(([key, value]) => {
+        res.setHeader(key, value);
+      });
+
+      if (limiter) {
+        const ip =
+          req.ip || req.socket?.remoteAddress || req.connection?.remoteAddress || 'unknown';
+        if (await limiter.isLimited(ip)) {
+          res.status(429).json({ error: 'Too Many Requests' });
+          return;
+        }
+      }
+
+      try {
+        if (req.body && typeof req.body === 'object') {
+          if (validate.scanForSecrets(req.body)) {
+            throw new SecureError(
+              'Security Violation: Potential secret leakage detected.',
+              'BAD_INPUT',
+            );
+          }
+        }
+      } catch (err: unknown) {
+        const secureErr = toSecureError(err, 'BAD_INPUT');
+        res.status(400).json(secureErr.toJSON());
+        return;
+      }
+
+      req.mitigator = {
+        sanitize: (html: string) => sanitize.sanitizeHtml(html),
+        safeJson: (text: string) => safeJson.parse(text),
+      };
+      next();
+    }
+  };
+};
+
+/**
  * NestJS Guard / Middleware class creator.
- * Dynamic NestJS Middleware to apply Mitigator protections.
+ * @deprecated Static `configure()` is scheduled for removal in v3.0.0; prefer {@link createMitigatorMiddleware}.
  */
 export class NestJsMitigatorMiddleware {
   private static limiter: RateLimiter | null = null;

@@ -38,7 +38,7 @@ export const stripTags = (
  * Blocks `url(...)`, `expression(...)`, `position: fixed/absolute` (UI redressing),
  * and external resource loading.
  */
-export const SAFE_CSS_STYLES: Record<string, Record<string, RegExp[]>> = {
+export const SAFE_CSS_STYLES: Record<string, Record<string, RegExp[]>> = Object.freeze({
   '*': {
     color: [/^#[0-9a-fA-F]{3,8}$/, /^rgb\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)$/, /^[a-zA-Z]+$/],
     'background-color': [
@@ -51,12 +51,12 @@ export const SAFE_CSS_STYLES: Record<string, Record<string, RegExp[]>> = {
     'font-style': [/^italic$/, /^normal$/, /^oblique$/],
     'text-decoration': [/^none$/, /^underline$/, /^line-through$/],
   },
-};
+});
 
 /**
- * Standard allowlist for "clean" HTML sanitization.
+ * Standard allowlist for "clean" HTML sanitization (frozen).
  */
-export const ALLOWLIST: Record<string, string[]> = {
+export const ALLOWLIST: Record<string, string[]> = Object.freeze({
   b: [],
   i: [],
   em: [],
@@ -68,7 +68,7 @@ export const ALLOWLIST: Record<string, string[]> = {
   li: [],
   br: [],
   span: ['style'],
-};
+});
 
 /**
  * Robust HTML sanitizer.
@@ -244,7 +244,7 @@ export const sanitizeMediaTags = (html: string): string => {
       '*': [
         'id',
         'class',
-        'viewBox',
+        'viewbox',
         'width',
         'height',
         'fill',
@@ -270,6 +270,14 @@ export const sanitizeMediaTags = (html: string): string => {
     allowedSchemes: ['http', 'https'],
     allowProtocolRelative: false,
     enforceHtmlBoundary: true,
+    transformTags: {
+      '*': (tagName, attribs) => {
+        const cleaned = { ...attribs };
+        if (cleaned.fill && /url\s*\(/i.test(cleaned.fill)) delete cleaned.fill;
+        if (cleaned.stroke && /url\s*\(/i.test(cleaned.stroke)) delete cleaned.stroke;
+        return { tagName, attribs: cleaned };
+      },
+    },
     parser: {
       lowerCaseTags: true,
       lowerCaseAttributeNames: true,
@@ -280,19 +288,20 @@ export const sanitizeMediaTags = (html: string): string => {
 /**
  * Validates if a string is a safe URL.
  * Rejects control characters, protocol-relative URLs (`//`), backslash authority bypasses (`/\`),
- * and any scheme outside `https:`, `http:`, `mailto:`, `tel:`.
+ * embedded credentials (`user:pass@`), and any scheme outside `https:`, `http:`, `mailto:`, `tel:`.
  */
 export const isSafeUrl = (url: string): boolean => {
+  if (typeof url !== 'string') return false;
   const trimmed = url.trim();
   // eslint-disable-next-line no-control-regex
-  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return false;
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed) || trimmed.includes('\\')) return false;
 
   const allowedProtocols = ['https:', 'http:', 'mailto:', 'tel:'];
   try {
     const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) return false;
     return allowedProtocols.includes(parsed.protocol);
   } catch {
-    if (trimmed.includes('\\')) return false;
     const low = trimmed.toLowerCase();
     return (
       !low.startsWith('javascript:') &&
