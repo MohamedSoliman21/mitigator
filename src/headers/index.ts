@@ -1,9 +1,7 @@
-import { randomBytes } from 'node:crypto';
-
 /**
- * Standard security header presets.
+ * Standard security header presets (frozen to prevent runtime policy tampering).
  */
-export const standardHeaders = {
+export const standardHeaders = Object.freeze({
   'Content-Security-Policy':
     "default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; object-src 'none'",
   'X-Frame-Options': 'DENY',
@@ -13,7 +11,7 @@ export const standardHeaders = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Embedder-Policy': 'require-corp',
   'Cross-Origin-Resource-Policy': 'same-origin',
-};
+});
 
 /**
  * CSP Directive Map type.
@@ -43,10 +41,17 @@ export type CSPDirectives = {
 };
 
 /**
- * Generates a random nonce for CSP headers.
+ * Generates a random base64 nonce for CSP headers using Web Crypto (`globalThis.crypto`),
+ * compatible with Node.js >=20, browsers, and Edge runtimes.
  */
 export const generateNonce = (length: number = 16): string => {
-  return randomBytes(length).toString('base64');
+  const bytes = new Uint8Array(length);
+  globalThis.crypto.getRandomValues(bytes);
+  let binary = '';
+  for (const element of bytes) {
+    binary += String.fromCodePoint(element);
+  }
+  return globalThis.btoa(binary);
 };
 
 const CSP_NONCE_REGEX = /^[A-Za-z0-9+/=-]+$/;
@@ -107,23 +112,31 @@ export const buildStrictCSP = (nonce: string): string => {
 };
 
 /**
- * Parses CSP violation report.
+ * Parses CSP violation reports in both legacy `application/csp-report` format
+ * and Reporting API v1 `application/reports+json` format (`body.blockedURL`).
  */
 export const parseCSPReport = (reportBody: unknown) => {
   if (!reportBody || typeof reportBody !== 'object') return null;
   const bodyRecord = reportBody as Record<string, unknown>;
-  const report =
+  const firstEntry = Array.isArray(reportBody)
+    ? (reportBody[0] as Record<string, unknown> | undefined)
+    : bodyRecord;
+  const rawReport =
     (bodyRecord['csp-report'] as Record<string, unknown> | undefined) ||
-    (Array.isArray(reportBody) ? (reportBody[0] as Record<string, unknown>) : bodyRecord);
-  if (!report?.['blocked-uri']) return null;
+    (firstEntry?.body && typeof firstEntry.body === 'object'
+      ? (firstEntry.body as Record<string, unknown>)
+      : firstEntry);
+
+  const blockedUri = rawReport?.['blocked-uri'] ?? rawReport?.['blockedURL'];
+  if (!blockedUri) return null;
   return {
-    documentUri: report['document-uri'],
-    referrer: report['referrer'],
-    blockedUri: report['blocked-uri'],
-    violatedDirective: report['violated-directive'],
-    originalPolicy: report['original-policy'],
-    disposition: report['disposition'],
-    statusCode: report['status-code'],
+    documentUri: rawReport?.['document-uri'] ?? rawReport?.['documentURL'],
+    referrer: rawReport?.['referrer'],
+    blockedUri,
+    violatedDirective: rawReport?.['violated-directive'] ?? rawReport?.['effectiveDirective'],
+    originalPolicy: rawReport?.['original-policy'] ?? rawReport?.['originalPolicy'],
+    disposition: rawReport?.['disposition'],
+    statusCode: rawReport?.['status-code'] ?? rawReport?.['statusCode'],
     timestamp: new Date().toISOString(),
   };
 };
@@ -209,7 +222,11 @@ export const createCorsGuard = (options: CorsGuardOptions) => {
     maxAge = 86400,
   } = options;
 
-  if (allowCredentials && allowedOrigins.includes('*')) {
+  const origins = new Set(allowedOrigins);
+  const methods = [...allowedMethods];
+  const allowHdrs = [...allowedHeaders];
+
+  if (allowCredentials && origins.has('*')) {
     throw new Error(
       'Security Error: Wildcard "*" origin cannot be combined with allowCredentials: true.',
     );
@@ -217,15 +234,15 @@ export const createCorsGuard = (options: CorsGuardOptions) => {
 
   return (requestOrigin?: string): Record<string, string> | null => {
     if (!requestOrigin) return null;
-    const isWildcard = allowedOrigins.includes('*');
-    if (!isWildcard && !allowedOrigins.includes(requestOrigin)) {
+    const isWildcard = origins.has('*');
+    if (!isWildcard && !origins.has(requestOrigin)) {
       return null;
     }
 
     const headers: Record<string, string> = {
       'Access-Control-Allow-Origin': isWildcard ? '*' : requestOrigin,
-      'Access-Control-Allow-Methods': allowedMethods.join(', '),
-      'Access-Control-Allow-Headers': allowedHeaders.join(', '),
+      'Access-Control-Allow-Methods': methods.join(', '),
+      'Access-Control-Allow-Headers': allowHdrs.join(', '),
       'Access-Control-Max-Age': String(maxAge),
       Vary: 'Origin',
     };

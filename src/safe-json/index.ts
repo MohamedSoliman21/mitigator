@@ -1,7 +1,6 @@
-import { Buffer } from 'node:buffer';
-
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const DEFAULT_MAX_BYTES = 1024 * 1024; // 1 MiB
+const utf8Encoder = new TextEncoder();
 
 /**
  * Linear O(n) pre-parse nesting depth scanner for JSON strings.
@@ -12,8 +11,8 @@ const exceedsJsonDepth = (text: string, maxDepth: number): boolean => {
   let inString = false;
   let escaped = false;
 
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
+  for (const element of text) {
+    const ch = element;
     if (inString) {
       if (escaped) {
         escaped = false;
@@ -46,7 +45,7 @@ export const parse = <T = unknown>(
   maxDepth: number = 10,
   maxBytes: number = DEFAULT_MAX_BYTES,
 ): T => {
-  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+  if (utf8Encoder.encode(text).byteLength > maxBytes) {
     throw new Error('Security Error: JSON payload exceeds maximum allowed size (DoS protection).');
   }
   if (exceedsJsonDepth(text, maxDepth)) {
