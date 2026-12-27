@@ -18,12 +18,9 @@ export const basicAuth = (user: string, pass: string): string => {
 
 /**
  * Passkey / WebAuthn Core Helper to verify an authentication signature.
- * Supports industry-standard RS256 and ES256 algorithms.
  *
- * @param challenge The challenge originally sent to the client.
- * @param response Authenticatable data from the client (authenticatorData + clientDataJSON).
- * @param signature The cryptographic signature from the WebAuthn response.
- * @param publicKey The credential's public key (PEM format).
+ * @deprecated Scheduled for removal in v3.0.0. This helper does not verify `_challenge`;
+ * use {@link verifyPasskeyAssertion} for full WebAuthn Level 2 §7.2 verification.
  */
 export const verifyPasskeySignature = (
   _challenge: string | Buffer,
@@ -111,7 +108,7 @@ export const isHoneyToken = (token: string, prefix: string = 'sk'): boolean => {
  *   Cookie pattern), protecting against subdomain cookie-tossing.
  */
 export const generateCSRF = (secret?: string, sessionId?: string) => {
-  if (secret !== undefined && secret.length === 0) {
+  if (secret?.length === 0) {
     throw new TypeError('Mitigator: CSRF secret cannot be an empty string.');
   }
   const token = randomBytes(32).toString('hex');
@@ -127,7 +124,7 @@ export const verifyCSRF = (
   sessionId?: string,
 ): boolean => {
   if (!providedToken || !cookieToken) return false;
-  if (secret !== undefined && secret.length === 0) return false;
+  if (secret?.length === 0) return false;
 
   // Enforce strict hex token of at least 32 bytes (64 hex chars), eliminating both
   // Buffer.from(..., 'hex') truncation bypasses and sessionId!token delimiter ambiguity.
@@ -354,8 +351,14 @@ export const parseAuthenticatorData = (authData: Buffer): AuthenticatorDataResul
       return { rpIdHash, flags, signCount, extensionsPresent };
     }
 
+    if (authData.length < 55) {
+      return null;
+    }
     const aaguid = authData.subarray(37, 53);
     const credentialIdLength = authData.readUInt16BE(53);
+    if (authData.length < 55 + credentialIdLength) {
+      return null;
+    }
     const credentialId = authData.subarray(55, 55 + credentialIdLength);
     const publicKeyBytes = authData.subarray(55 + credentialIdLength);
 
@@ -433,19 +436,24 @@ export interface PasskeyAssertionOptions {
   rpId?: string;
   /** When `true`, requires the User Verified (UV, bit 2) flag in `authData` (§7.2 step 16). */
   requireUserVerification?: boolean;
+  /** Signature hash algorithm (default `'sha256'`; pass `null` for Ed25519). */
+  algorithm?: 'sha256' | 'sha384' | 'sha512' | null;
 }
 
 const decodeClientDataJSON = (
   clientDataJSONStr: string,
-): { jsonStr: string; clientData: Record<string, unknown> } => {
+): { rawBytes: Buffer; clientData: Record<string, unknown> } => {
   try {
     return {
-      jsonStr: clientDataJSONStr,
+      rawBytes: Buffer.from(clientDataJSONStr, 'utf8'),
       clientData: JSON.parse(clientDataJSONStr) as Record<string, unknown>,
     };
   } catch {
-    const jsonStr = Buffer.from(clientDataJSONStr, 'base64url').toString('utf8');
-    return { jsonStr, clientData: JSON.parse(jsonStr) as Record<string, unknown> };
+    const rawBytes = Buffer.from(clientDataJSONStr, 'base64url');
+    return {
+      rawBytes,
+      clientData: JSON.parse(rawBytes.toString('utf8')) as Record<string, unknown>,
+    };
   }
 };
 
@@ -495,11 +503,16 @@ export const verifyPasskeyAssertion = (
       origin: expectedOrigin,
       rpId,
       requireUserVerification,
+      algorithm = 'sha256',
     } = typeof expectedOriginOrOptions === 'string'
       ? { origin: expectedOriginOrOptions }
       : expectedOriginOrOptions;
 
-    const { jsonStr, clientData } = decodeClientDataJSON(clientDataJSONStr);
+    if (!expectedOrigin) {
+      return { verified: false, error: 'Expected origin is required.' };
+    }
+
+    const { rawBytes, clientData } = decodeClientDataJSON(clientDataJSONStr);
 
     if (clientData.type !== 'webauthn.get') {
       return { verified: false, error: 'Invalid type (expected webauthn.get).' };
@@ -529,9 +542,9 @@ export const verifyPasskeyAssertion = (
     );
     if (!authCheck.ok) return { verified: false, error: authCheck.error };
 
-    const clientDataHash = createHash('sha256').update(Buffer.from(jsonStr, 'utf8')).digest();
+    const clientDataHash = createHash('sha256').update(rawBytes).digest();
     const signedData = Buffer.concat([authData, clientDataHash]);
-    if (!verify('sha256', signedData, publicKeyPem, signature)) {
+    if (!verify(algorithm, signedData, publicKeyPem, signature)) {
       return { verified: false, error: 'Signature verification failed.' };
     }
 
@@ -541,19 +554,60 @@ export const verifyPasskeyAssertion = (
   }
 };
 
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+const decodeBase32 = (input: string): Buffer => {
+  const cleaned = input.toUpperCase().replaceAll(/[\s=-]/g, '');
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of cleaned) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) {
+      throw new TypeError(`Mitigator: Invalid Base32 character "${ch}".`);
+    }
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+};
+
+export interface TOTPOptions {
+  stepSeconds?: number;
+  digits?: number;
+  timestampMs?: number;
+  /** Secret encoding when `secret` is a string (`'utf8'` default for v2 compat, `'base32'` for authenticator apps). */
+  encoding?: 'utf8' | 'base32';
+}
+
 /**
  * Generates a Time-based One-Time Password (TOTP) per RFC 6238.
  */
-export const generateTOTP = (
-  secret: string | Buffer,
-  options: { stepSeconds?: number; digits?: number; timestampMs?: number } = {},
-): string => {
-  const { stepSeconds = 30, digits = 6, timestampMs = Date.now() } = options;
+export const generateTOTP = (secret: string | Buffer, options: TOTPOptions = {}): string => {
+  const { stepSeconds = 30, digits = 6, timestampMs = Date.now(), encoding = 'utf8' } = options;
+  if (!Number.isFinite(stepSeconds) || stepSeconds <= 0) {
+    throw new RangeError('Mitigator: TOTP stepSeconds must be a positive number.');
+  }
+  if (!Number.isInteger(digits) || digits < 6 || digits > 10) {
+    throw new RangeError('Mitigator: TOTP digits must be an integer between 6 and 10.');
+  }
+  if (!Number.isFinite(timestampMs) || timestampMs < 0) {
+    throw new RangeError('Mitigator: TOTP timestampMs must be non-negative.');
+  }
+
   const counter = Math.floor(timestampMs / 1000 / stepSeconds);
   const counterBuf = Buffer.alloc(8);
   counterBuf.writeBigUInt64BE(BigInt(counter));
 
-  const key = Buffer.isBuffer(secret) ? secret : Buffer.from(secret, 'utf8');
+  const key = Buffer.isBuffer(secret)
+    ? secret
+    : encoding === 'base32'
+      ? decodeBase32(secret)
+      : Buffer.from(secret, 'utf8');
   const hmac = createHmac('sha1', key).update(counterBuf).digest();
   const offset = (hmac.at(-1) ?? 0) & 0x0f;
   const code =
@@ -566,27 +620,52 @@ export const generateTOTP = (
 };
 
 /**
- * Verifies a TOTP code using timing-safe comparison across a configurable drift window.
+ * Verifies a TOTP code and returns the matched time-step counter so callers can
+ * persist `lastMatchedCounter` and block same-step replay attacks (RFC 6238 §5.2).
  */
-export const verifyTOTP = (
+export const verifyTOTPWithDelta = (
   token: string,
   secret: string | Buffer,
-  options: { stepSeconds?: number; digits?: number; window?: number; timestampMs?: number } = {},
-): boolean => {
-  const { stepSeconds = 30, digits = 6, window = 1, timestampMs = Date.now() } = options;
-  if (!/^\d+$/.test(token) || token.length !== digits) return false;
+  options: TOTPOptions & { window?: number } = {},
+): { valid: boolean; matchedCounter?: number } => {
+  const {
+    stepSeconds = 30,
+    digits = 6,
+    window = 1,
+    timestampMs = Date.now(),
+    encoding = 'utf8',
+  } = options;
+  if (!/^\d+$/.test(token) || token.length !== digits) return { valid: false };
   const tokenBuf = Buffer.from(token, 'utf8');
+  const baseCounter = Math.floor(timestampMs / 1000 / stepSeconds);
 
+  let matched = false;
+  let matchedCounter: number | undefined;
   for (let i = -window; i <= window; i++) {
     const candidate = generateTOTP(secret, {
       stepSeconds,
       digits,
       timestampMs: timestampMs + i * stepSeconds * 1000,
+      encoding,
     });
     const candidateBuf = Buffer.from(candidate, 'utf8');
-    if (timingSafeEqual(tokenBuf, candidateBuf)) return true;
+    if (timingSafeEqual(tokenBuf, candidateBuf)) {
+      matched = true;
+      matchedCounter = baseCounter + i;
+    }
   }
-  return false;
+  return matched ? { valid: true, matchedCounter } : { valid: false };
+};
+
+/**
+ * Verifies a TOTP code using timing-safe comparison across a configurable drift window.
+ */
+export const verifyTOTP = (
+  token: string,
+  secret: string | Buffer,
+  options: TOTPOptions & { window?: number } = {},
+): boolean => {
+  return verifyTOTPWithDelta(token, secret, options).valid;
 };
 
 /**

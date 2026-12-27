@@ -112,31 +112,39 @@ export const runIsolatedCrypto = async <T = unknown>(
   });
 };
 
-// Galois Field 256 Log/Exp tables for polynomial math in Shamir's Secret Sharing
-const gfExp = new Uint8Array(256);
-const gfLog = new Uint8Array(256);
-let gfX = 1;
-for (let i = 0; i < 255; i++) {
-  gfExp[i] = gfX;
-  gfLog[gfX] = i;
-  gfX = gfX << 1;
-  if (gfX & 0x100) {
-    // Primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11d), as used by Reed-Solomon codes.
-    // Note: this is NOT the AES polynomial (0x11b), for which 2 is not a generator.
-    gfX = gfX ^ 0x11d;
-  }
-}
-gfExp[255] = gfExp[0];
-
+// Constant-time Galois Field GF(256) arithmetic over primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11d).
+// Uses bit-wise carryless multiplication to avoid secret-dependent table-lookup cache-timing leaks.
 const gfMul = (a: number, b: number): number => {
-  if (a === 0 || b === 0) return 0;
-  return gfExp[(gfLog[a] + gfLog[b]) % 255];
+  let p = 0;
+  let aa = a & 0xff;
+  let bb = b & 0xff;
+  for (let i = 0; i < 8; i++) {
+    const mask = -(bb & 1);
+    p ^= aa & mask;
+    const hiBit = aa & 0x80;
+    aa = (aa << 1) & 0xff;
+    aa ^= hiBit ? 0x1d : 0;
+    bb >>>= 1;
+  }
+  return p & 0xff;
+};
+
+// Fermat's Little Theorem in GF(2^8): a^(-1) = a^254 (constant-time exponentiation)
+const gfInv = (a: number): number => {
+  if ((a & 0xff) === 0) throw new Error('Division by zero in GF(256)');
+  let res = 1;
+  let base = a & 0xff;
+  let exp = 254;
+  while (exp > 0) {
+    if (exp & 1) res = gfMul(res, base);
+    base = gfMul(base, base);
+    exp >>>= 1;
+  }
+  return res;
 };
 
 const gfDiv = (a: number, b: number): number => {
-  if (a === 0) return 0;
-  if (b === 0) throw new Error('Division by zero in GF(256)');
-  return gfExp[(gfLog[a] - gfLog[b] + 255) % 255];
+  return gfMul(a, gfInv(b));
 };
 
 const evaluatePolynomial = (coefficients: number[], x: number): number => {
@@ -150,19 +158,24 @@ const evaluatePolynomial = (coefficients: number[], x: number): number => {
 };
 
 /**
- * Implements a production-grade verifiable Shamir's Secret Sharing (SSS) pattern to split
- * a master secret into multiple 'shares'. N-of-M shares are required to reconstruct.
- * This provides Threshold Security.
+ * Implements Shamir's Secret Sharing (SSS) over GF(256) with constant-time field arithmetic
+ * to split a secret into `sharesCount` shares where any `threshold` shares reconstruct it.
+ *
+ * Note: This is standard (non-verifiable) SSS — it does not include Feldman/Pedersen share
+ * commitments. Callers requiring share authenticity should authenticate shares with HMAC/AEAD.
  *
  * @param secret The master secret string or buffer.
- * @param sharesCount Global number of shares (M).
- * @param threshold Minimum number of shares required to reconstruct (N).
+ * @param sharesCount Total number of shares (M, integer 1..255).
+ * @param threshold Minimum number of shares required to reconstruct (N, integer 1..M).
  */
 export const splitSecret = (
   secret: string | Buffer,
   sharesCount: number,
   threshold: number,
 ): string[] => {
+  if (!Number.isInteger(sharesCount) || !Number.isInteger(threshold)) {
+    throw new TypeError('sharesCount and threshold must be integers.');
+  }
   if (threshold > sharesCount) throw new Error('Threshold cannot be greater than sharesCount.');
   if (threshold < 1) throw new Error('Threshold must be at least 1.');
   if (sharesCount > 255)
@@ -172,12 +185,14 @@ export const splitSecret = (
 
   const secretLen = secretBuffer.length;
   const shareBuffers = Array.from({ length: sharesCount }, () => Buffer.alloc(secretLen));
+  const randomCoeffs = threshold > 1 ? randomBytes(secretLen * (threshold - 1)) : Buffer.alloc(0);
+  let randOffset = 0;
 
   for (let byteIdx = 0; byteIdx < secretLen; byteIdx++) {
     const s = secretBuffer[byteIdx];
     const coefficients = [s];
     for (let k = 1; k < threshold; k++) {
-      coefficients.push(randomBytes(1)[0]);
+      coefficients.push(randomCoeffs[randOffset++]);
     }
 
     // Evaluate for each share at x = i + 1 (since x = 0 gives the secret itself)
@@ -197,15 +212,28 @@ export const splitSecret = (
 export const reconstructSecret = (shares: string[]): Buffer => {
   if (shares.length === 0) throw new Error('No shares provided.');
 
+  const seenX = new Set<number>();
   const parsedShares = shares.map((s) => {
-    const [xStr, hex] = s.split(':');
-    return {
-      x: Number.parseInt(xStr, 10),
-      y: Buffer.from(hex, 'hex'),
-    };
+    const colonIdx = s.indexOf(':');
+    if (colonIdx === -1) throw new Error('Invalid share format.');
+    const xStr = s.slice(0, colonIdx);
+    const hex = s.slice(colonIdx + 1);
+    if (!/^\d+$/.test(xStr)) throw new Error('Invalid share index.');
+    const x = Number.parseInt(xStr, 10);
+    if (x < 1 || x > 255 || seenX.has(x)) {
+      throw new Error('Invalid or duplicate share index (must be unique integer 1..255).');
+    }
+    seenX.add(x);
+    const y = hex.length === 0 ? Buffer.alloc(0) : decodeHexStrict(hex);
+    if (!y) throw new Error('Invalid share hex payload.');
+    return { x, y };
   });
 
   const secretLen = parsedShares[0].y.length;
+  if (parsedShares.some((s) => s.y.length !== secretLen)) {
+    throw new Error('All shares must have identical byte lengths.');
+  }
+
   const secretBuffer = Buffer.alloc(secretLen);
 
   for (let byteIdx = 0; byteIdx < secretLen; byteIdx++) {
@@ -553,20 +581,24 @@ export const sha256 = (data: string): string => {
 
 type WorkerTask = (args: unknown[]) => Promise<unknown>;
 
-const WORKER_TASKS: Record<string, WorkerTask> = {
-  hashPassword: async ([password, salt]) =>
-    password === undefined ? undefined : hashPassword(password as string, salt as string),
-  splitSecret: async ([secret, sharesCount, threshold]) =>
-    splitSecret(secret as string | Buffer, sharesCount as number, threshold as number),
-  reconstructSecret: async ([shares]) => reconstructSecret(shares as string[]).toString('hex'),
-};
+const WORKER_TASKS: Record<string, WorkerTask> = Object.assign(
+  Object.create(null) as Record<string, WorkerTask>,
+  {
+    hashPassword: async ([password, salt]: unknown[]) =>
+      password === undefined ? undefined : hashPassword(password as string, salt as string),
+    splitSecret: async ([secret, sharesCount, threshold]: unknown[]) =>
+      splitSecret(secret as string | Buffer, sharesCount as number, threshold as number),
+    reconstructSecret: async ([shares]: unknown[]) =>
+      reconstructSecret(shares as string[]).toString('hex'),
+  },
+);
 
 const runWorkerTask = async (
   port: { postMessage(msg: unknown): void },
   data: { functionName?: string; args?: unknown[] } | undefined,
 ): Promise<void> => {
   const { functionName = '', args = [] } = data || {};
-  const task = WORKER_TASKS[functionName];
+  const task = Object.hasOwn(WORKER_TASKS, functionName) ? WORKER_TASKS[functionName] : undefined;
   if (!task) {
     port.postMessage({ status: 'error', error: `Unknown function: ${functionName}` });
     return;
@@ -604,19 +636,32 @@ void startWorkerIfChild(); // NOSONAR
  * Versioned keyring for AES-256-GCM session encryption and zero-downtime key rotation.
  */
 export class Keyring {
+  private readonly keyMap = new Map<string, Buffer>();
+
   constructor(
     public readonly currentVersion: string,
-    private readonly keys: Record<string, string | Buffer>,
+    keys: Record<string, string | Buffer>,
   ) {
-    if (!keys[currentVersion]) {
+    if (!currentVersion || currentVersion.includes(':')) {
+      throw new Error('Keyring: currentVersion must be non-empty and cannot contain ":".');
+    }
+    for (const [ver, raw] of Object.entries(keys)) {
+      if (!ver || ver.includes(':')) {
+        throw new Error(`Keyring: version "${ver}" cannot be empty or contain ":".`);
+      }
+      const buf = Buffer.isBuffer(raw) ? raw : decodeHexStrict(raw, 32);
+      if (buf?.length !== 32) {
+        throw new Error(`Keyring: key for version "${ver}" must be exactly 32 bytes (256-bit).`);
+      }
+      this.keyMap.set(ver, buf);
+    }
+    if (!this.keyMap.has(currentVersion)) {
       throw new Error(`Keyring: currentVersion "${currentVersion}" not found in keys map.`);
     }
   }
 
   getKey(version: string): Buffer | undefined {
-    const k = this.keys[version];
-    if (!k) return undefined;
-    return Buffer.isBuffer(k) ? k : Buffer.from(k, 'hex');
+    return this.keyMap.get(version);
   }
 }
 
@@ -702,11 +747,8 @@ export const rotateSession = (
   const envelope = decryptEnvelopeWithKeyring(sessionStr, keyring, options.aad);
   if (!envelope) return null;
   const remainingTtlMs =
-    options.ttlMs !== undefined
-      ? options.ttlMs
-      : envelope.exp !== undefined
-        ? Math.max(0, envelope.exp - Date.now())
-        : undefined;
+    options.ttlMs ??
+    (envelope.exp !== undefined ? Math.max(0, envelope.exp - Date.now()) : undefined);
   return encryptSessionWithKeyring(envelope.data, keyring, {
     aad: options.aad,
     ttlMs: remainingTtlMs,
