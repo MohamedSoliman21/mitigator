@@ -1,6 +1,6 @@
 {
   "name": "mitigator",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "A production-grade, security-first TypeScript library for Node.js. Defends against XSS, Prototype Pollution, Path Traversal, SQL/NoSQL Injection, and more. Includes adaptive rate limiting, WebAuthn/Passkeys, AES-256-GCM sessions, and post-quantum cryptography (WOTS).",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -20,6 +20,16 @@
       "types": "./dist/crypto/index.d.ts",
       "import": "./dist/crypto/index.js",
       "require": "./dist/crypto/index.cjs"
+    },
+    "./edge": {
+      "import": {
+        "types": "./dist/edge/index.d.ts",
+        "default": "./dist/edge/index.js"
+      },
+      "require": {
+        "types": "./dist/edge/index.d.cts",
+        "default": "./dist/edge/index.cjs"
+      }
     },
     "./fs": {
       "types": "./dist/fs/index.d.ts",
@@ -85,7 +95,7 @@
     "mitigator-audit": "dist/bin/mitigator-audit.js"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.3.0"
   },
   "publishConfig": {
     "access": "public"

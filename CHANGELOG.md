@@ -11,6 +11,27 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [2.2.0] — 2026-12-27
+
+### Added
+
+- **Zero-Node Edge Runtime Entrypoint (`mitigator/edge`)**: Added dedicated Edge-compatible subpath export (`nextJsMiddleware`, `fetchMiddleware`, `headers`, `safeJson`, `safeMerge`) with zero `node:*` imports; migrated `headers.generateNonce()` to Web Crypto (`globalThis.crypto.getRandomValues`) and `safeJson.parse()` to `TextEncoder`.
+- **NestJS DI Middleware Factory & Server Preset Options (`presets`)**: Added `createMitigatorMiddleware(options)` and configurable `store` (`RedisStore`) + `headers` overrides on `expressMiddleware`.
+- **TOTP Base32 & Replay Counter (`auth`)**: Added `encoding?: 'utf8' | 'base32'` to `generateTOTP`/`verifyTOTP` and added `verifyTOTPWithDelta()` returning `{ valid, matchedCounter }` for RFC 6238 §5.2 replay protection.
+- **Rate-Limiter Lifecycle & Bounds (`rate-limit`)**: Added `destroy()` to `RateLimiter` and `AdaptiveRateLimiter`, `maxKeys` caps to `MemoryStore` and `TokenBucket`, negative-token rejection in `TokenBucket`, and dedicated `${id}:killed` ban keys.
+
+### Fixed
+
+- **WebAuthn & Shamir & Keyring Hardening (`auth`, `crypto`)**: Hashed raw `clientDataJSON` bytes + added algorithm option and `!expectedOrigin` check in `verifyPasskeyAssertion`; bounds-checked `parseAuthenticatorData`; replaced GF(256) lookup tables with constant-time bit-wise field arithmetic, batched `randomBytes`, and strict share validation in Shamir SSS; backed `Keyring` with `Map` + 32-byte key & `:` validation; protected `WORKER_TASKS` with `Object.create(null)` + `Object.hasOwn`.
+- **Headers, HTTP, Sanitize, Validate & FS Polish**: Added Reporting API v1 support to `parseCSPReport`, froze exported security constants, fixed `sanitizeMediaTags` `viewBox` + external `fill="url(...)"`, blocked embedded credentials & `\` in `isSafeUrl`, fixed `isSecure` `trustProxy` option, `analyzeDoSThreat` chunked POST false positive, `normalizeUrl` multi-slash collapsing, `isType([], 'object')`/`NaN`, `enforceSchema` `Object.hasOwn`, `maskPII` Bearer `+/=` + Luhn check, `checkPwnedPassword` `Add-Padding: true`, `resolveSafePath` `..config` false positive, and Express 4 async error forwarding + `res.headersSent` guard.
+- **CI & Packaging**: Added `./edge` subpath export, bumped `engines.node` to `>=20.3.0`, added `permissions: { contents: read }` and Windows + Node 24 CI matrix, and added git-tag-to-`package.json` verification in `publish.yml`.
+
+### Deprecated
+
+- Marked `auth.verifyPasskeySignature` and static `NestJsMitigatorMiddleware.configure` as `@deprecated` for removal in `v3.0.0`.
+
+---
+
 ## [2.1.0] — 2026-12-11
 
 ### Security
@@ -294,7 +315,8 @@ count: 0`) from "HIBP API was unreachable" (`apiAvailable: false`).
 - 200 unit tests across all modules. 100% line coverage.
 - GitHub Actions CI with Node.js 18/20/22 matrix, lint, format check, build, and coverage.
 
-[Unreleased]: https://github.com/MohamedSoliman21/mitigator/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/MohamedSoliman21/mitigator/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/MohamedSoliman21/mitigator/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/MohamedSoliman21/mitigator/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/MohamedSoliman21/mitigator/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/MohamedSoliman21/mitigator/compare/v1.1.0...v2.0.0
